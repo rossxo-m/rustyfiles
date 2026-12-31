@@ -107,6 +107,9 @@ pub struct Record {
     pub moves: Vec<(PathBuf, PathBuf)>,
     /// (original path, path inside the Recycle Bin) of every file sent there.
     pub recycled: Vec<(PathBuf, PathBuf)>,
+    /// (original path, where its content stays) of those of them that went only because it is there a second time. A Redo has to look
+    /// again whether it still is ([`is_elsewhere`]).
+    pub kept: Vec<(PathBuf, PathBuf)>,
     /// Folders the run had to create, outermost first.
     pub created_dirs: Vec<PathBuf>,
 }
@@ -510,73 +513,113 @@ pub fn run(steps: &[Step], opts: &RunOptions, recycler: &dyn Recycler, progress:
     let mut rep = Report { record: Record { token: TOKENS.fetch_add(1, Ordering::Relaxed), ..Record::default() }, ..Report::default() };
     let take = steps.len().min(opts.cap);
     rep.deferred_by_cap = steps.len() - take;
-    let mut bin: Vec<&Step> = Vec::new();
-    // (asked before anything moves: a rule of the same run may put the original away as well)
-    let alone: Vec<bool> = steps[..take].iter().map(|st| !still_kept(st, opts, &|| cancel.load(Ordering::Relaxed))).collect();
-    for (i, st) in steps[..take].iter().enumerate() {
-        if cancel.load(Ordering::Relaxed) {
+    run_in_order(&steps[..take], opts, recycler, progress, cancel, &mut rep);
+    progress(take, take, "");
+    rep
+}
+
+/// First what a rule throws away, then what goes only because its content is there a second time ([`Step::kept`]), the moves last.
+///
+/// WHY: the second time can be a file of the same run. Thrown away by another rule, it has to be gone when its copy is looked at, so that
+/// the copy stays; moved, it must not have left yet. And a copy is compared right before it goes, not once at the start: the moves can
+/// take minutes, in which the original can be changed or deleted.
+fn run_in_order(steps: &[Step], opts: &RunOptions, recycler: &dyn Recycler, progress: &dyn Fn(usize, usize, &str), cancel: &AtomicBool, rep: &mut Report) {
+    let stop = || cancel.load(Ordering::Relaxed);
+    let name_of = |st: &Step| st.source.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let mut done = 0;
+    let mut goes_on = |st: &Step, rep: &mut Report| {
+        rep.cancelled = stop();
+        if !rep.cancelled {
+            progress(done, steps.len(), &name_of(st));
+            done += 1;
+        }
+        !rep.cancelled
+    };
+    let fits_the_bin = |st: &Step| -> Result<(), Why> {
+        inspect(st, opts)?;
+        if !recycler.can_recycle(&st.source) {
+            Err(Why::NoRecycleBin)
+        } else if !recycler.bin_takes(&st.source) {
+            Err(Why::BinRefuses)
+        } else {
+            Ok(())
+        }
+    };
+    let (to_bin, moves): (Vec<&Step>, Vec<&Step>) = steps.iter().partition(|st| matches!(st.dest, Dest::Recycle));
+    let (mut doubles, thrown): (Vec<&Step>, Vec<&Step>) = to_bin.into_iter().partition(|st| st.kept.is_some());
+
+    let mut bin = Vec::new();
+    for st in thrown {
+        if !goes_on(st, rep) {
+            return;
+        }
+        match fits_the_bin(st) {
+            Ok(()) => bin.push(st.source.clone()),
+            Err(why) => rep.skipped.push(Skip { path: st.source.clone(), why }),
+        }
+    }
+    recycle(&bin, recycler, rep);
+
+    // (the copy of a copy before the one it was compared with: a copy's name is always longer or later than its original's)
+    doubles.sort_by_key(|st| {
+        let name = name_of(st);
+        std::cmp::Reverse((name.chars().count(), name))
+    });
+    for st in doubles {
+        if !goes_on(st, rep) {
+            return;
+        }
+        let Some(kept) = &st.kept else { continue };
+        let fits = fits_the_bin(st).and_then(|()| if is_elsewhere(&st.source, kept, opts.unpacked, &stop) { Ok(()) } else { Err(Why::OnlyOne) });
+        // (stopped while it was compared: that says nothing about the file)
+        if stop() {
             rep.cancelled = true;
-            break;
+            return;
         }
-        let name = st.source.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        progress(i, take, &name);
-        if alone[i] {
-            rep.skipped.push(Skip { path: st.source.clone(), why: Why::OnlyOne });
-            continue;
+        match fits {
+            Ok(()) => {
+                if recycle(std::slice::from_ref(&st.source), recycler, rep) {
+                    rep.record.kept.push((st.source.clone(), kept.clone()));
+                }
+            }
+            Err(why) => rep.skipped.push(Skip { path: st.source.clone(), why }),
         }
+    }
+
+    for st in moves {
+        if !goes_on(st, rep) {
+            return;
+        }
+        let Dest::Move(dest) = &st.dest else { continue };
         if let Err(why) = inspect(st, opts) {
             rep.skipped.push(Skip { path: st.source.clone(), why });
             continue;
         }
-        match &st.dest {
-            Dest::Recycle => {
-                if !recycler.can_recycle(&st.source) {
-                    rep.skipped.push(Skip { path: st.source.clone(), why: Why::NoRecycleBin });
-                } else if !recycler.bin_takes(&st.source) {
-                    rep.skipped.push(Skip { path: st.source.clone(), why: Why::BinRefuses });
-                } else {
-                    bin.push(st);
-                }
-            }
-            Dest::Move(dest) => match do_move(&st.source, dest, &mut rep.record.created_dirs) {
-                Ok(done) => rep.record.moves.push((st.source.clone(), done)),
-                Err(e) => rep.failed.push(Failure { path: st.source.clone(), message: e }),
-            },
+        match do_move(&st.source, dest, &mut rep.record.created_dirs) {
+            Ok(done) => rep.record.moves.push((st.source.clone(), done)),
+            Err(e) => rep.failed.push(Failure { path: st.source.clone(), message: e }),
         }
     }
-    // The bin goes last, in one go, which can be long after the first check (cross-drive copies in
-    // between): every file is looked at once more right before it is sent.
-    let mut checked: Vec<&Step> = Vec::new();
-    if !rep.cancelled {
-        for st in bin {
-            match inspect(st, opts) {
-                Ok(()) => checked.push(st),
-                Err(why) => rep.skipped.push(Skip { path: st.source.clone(), why }),
-            }
-        }
+}
+
+/// Sends the files to the bin and writes down what went and what did not. Whether all of them went.
+fn recycle(paths: &[PathBuf], recycler: &dyn Recycler, rep: &mut Report) -> bool {
+    if paths.is_empty() {
+        return true;
     }
-    let bin = checked;
-    if !bin.is_empty() && !rep.cancelled {
-        let paths: Vec<PathBuf> = bin.iter().map(|s| s.source.clone()).collect();
-        progress(take, take, "");
-        match recycler.recycle(&paths) {
-            Ok(pairs) => {
-                for p in &paths {
-                    if !pairs.iter().any(|(orig, _)| norm(orig) == norm(p)) {
-                        rep.failed.push(Failure { path: p.clone(), message: tx("Geri Dönüşüm Kutusu'na gönderilemedi").to_string() });
-                    }
-                }
-                rep.record.recycled = pairs;
-            }
-            Err(e) => {
-                for p in paths {
-                    rep.failed.push(Failure { path: p, message: format!("{e:#}") });
+    let failed_before = rep.failed.len();
+    match recycler.recycle(paths) {
+        Ok(pairs) => {
+            for p in paths {
+                if !pairs.iter().any(|(orig, _)| norm(orig) == norm(p)) {
+                    rep.failed.push(Failure { path: p.clone(), message: tx("Geri Dönüşüm Kutusu'na gönderilemedi").to_string() });
                 }
             }
+            rep.record.recycled.extend(pairs);
         }
+        Err(e) => rep.failed.extend(paths.iter().map(|p| Failure { path: p.clone(), message: format!("{e:#}") })),
     }
-    progress(take, take, "");
-    rep
+    rep.failed.len() == failed_before
 }
 
 /// Moves one file; a name that turns out to be taken (someone else was faster than the plan)
@@ -625,6 +668,7 @@ pub struct UndoReport {
 pub fn undo_moves(rec: &Record) -> UndoReport {
     let mut out = UndoReport::default();
     out.done.token = rec.token;
+    out.done.kept = rec.kept.clone();
     for (from, to) in rec.moves.iter().rev() {
         let fail = |out: &mut UndoReport, m: &'static str| out.failed.push(Failure { path: to.clone(), message: m.to_string() });
         if std::fs::symlink_metadata(verbatim(to)).is_err() {
@@ -656,6 +700,7 @@ pub fn undo_moves(rec: &Record) -> UndoReport {
 pub fn redo_moves(rec: &Record) -> UndoReport {
     let mut out = UndoReport::default();
     out.done.token = rec.token;
+    out.done.kept = rec.kept.clone();
     for (from, to) in &rec.moves {
         if std::fs::symlink_metadata(verbatim(from)).is_err() || std::fs::symlink_metadata(verbatim(to)).is_ok() {
             out.failed.push(Failure { path: from.clone(), message: tx("Dosya taşınamadı").to_string() });
@@ -767,18 +812,18 @@ fn same_bytes(a: &Path, b: &Path, cancelled: &dyn Fn() -> bool) -> bool {
     matches!(rf_core::panecompare::same_content(&verbatim(a), &verbatim(b), &mut |_| {}, cancelled), Ok(Some(true)))
 }
 
-/// Is what a step counts on ([`Step::kept`]) still so? Looked at anew, not only whether something is there: a preview can stay open for
-/// long, and the original be changed or the unpacked files deleted meanwhile.
-fn still_kept(st: &Step, opts: &RunOptions, cancelled: &dyn Fn() -> bool) -> bool {
-    let Some(kept) = &st.kept else { return true };
-    // (a file that is gone itself is told as that, by `inspect`)
-    if !exists(&st.source) {
-        return true;
+/// Is the content of `source` in `kept` as well: the same bytes in the original of a copy, or every file of an archive in the folder it
+/// was unpacked to? Looked at anew, not only whether something is there: a preview can stay open for long, and the original be changed or
+/// the unpacked files deleted meanwhile. Blocking: it reads the files.
+pub fn is_elsewhere(source: &Path, kept: &Path, unpacked: UnpackedIn, cancelled: &dyn Fn() -> bool) -> bool {
+    // (a file that is only online by now would be downloaded to be compared)
+    if size_here(source).is_none() {
+        return false;
     }
     if std::fs::metadata(verbatim(kept)).is_ok_and(|m| m.is_dir()) {
-        return (opts.unpacked)(&st.source, cancelled).is_some();
+        return unpacked(source, cancelled).is_some();
     }
-    size_here(kept).is_some() && same_bytes(&st.source, kept, cancelled)
+    size_here(kept).is_some() && same_bytes(source, kept, cancelled)
 }
 
 /// Can the folder be opened to list its files? `None`: yes. Otherwise the reason, from the system
@@ -860,8 +905,8 @@ mod tests {
             anyhow::ensure!(!self.fail, "no bin");
             std::fs::create_dir_all(&self.dir)?;
             let mut out = Vec::new();
-            for (i, p) in paths.iter().enumerate() {
-                let to = self.dir.join(format!("{i}-{}", p.file_name().unwrap().to_string_lossy()));
+            for p in paths {
+                let to = self.dir.join(format!("{}-{}", self.sent.borrow().len(), p.file_name().unwrap().to_string_lossy()));
                 std::fs::rename(p, &to)?;
                 self.sent.borrow_mut().push(p.clone());
                 out.push((p.clone(), to));
@@ -1610,6 +1655,41 @@ mod tests {
         let rep = go(&steps, &RunOptions::manual(now()), &FakeBin::new(&d));
         assert!(copy.exists());
         assert_eq!(rep.skipped, [Skip { path: copy, why: Why::OnlyOne }]);
+    }
+
+    #[test]
+    fn a_copy_stays_when_a_rule_of_the_same_run_throws_its_original_away() {
+        let d = Dir::new("copies-thrown");
+        let original = d.write("setup.exe", "same");
+        let copy = d.write("setup (1).exe", "same");
+        let second = d.write("setup (1) (1).exe", "same");
+        let step = |source: &Path, kept: Option<&Path>| Step { source: source.into(), kept: kept.map(Path::to_path_buf), ..copies_plan(&d, vec![]).remove(0) };
+        // in any order: the original goes by a rule of its own, and is what the copy was compared with
+        let steps = [step(&copy, Some(&original)), step(&second, Some(&copy)), step(&original, None)];
+        let rep = go(&steps, &RunOptions::manual(now()), &FakeBin::new(&d));
+        assert!(copy.exists() && !original.exists() && !second.exists(), "{rep:?}");
+        assert_eq!(rep.skipped, [Skip { path: copy.clone(), why: Why::OnlyOne }]);
+        assert_eq!(rep.record.recycled.len(), 2);
+        assert_eq!(rep.record.kept, [(second, copy)], "what a Redo has to look at again");
+    }
+
+    #[test]
+    fn a_copy_is_compared_again_right_before_it_goes() {
+        let d = Dir::new("copies-late");
+        for n in ["a.txt", "b.txt", "a (1).txt", "b (1).txt"] {
+            d.write(n, "same");
+        }
+        let steps = copies_plan(&d, vec![]);
+        assert_eq!(steps.len(), 2);
+        // somebody works in the folder while the run is at its first copy: the other one's original is changed
+        let rep = run(&steps, &RunOptions::manual(now()), &FakeBin::new(&d), &|done, _, name| {
+            if done == 1 {
+                std::fs::write(d.p(&name.replace(" (1)", "")), "SAME").unwrap();
+            }
+        }, &AtomicBool::new(false));
+        assert_eq!((rep.record.recycled.len(), rep.skipped.len()), (1, 1), "{rep:?}");
+        assert_eq!(rep.skipped[0].why, Why::OnlyOne);
+        assert!(rep.skipped[0].path.exists());
     }
 
     #[test]

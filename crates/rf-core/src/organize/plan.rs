@@ -440,6 +440,9 @@ pub fn plan(rules: &[Rule], facts: &[FileFact], ctx: &PlanContext) -> Plan {
         taken.insert(norm(&dest));
         out.steps.push(step(Dest::Move(dest)));
     }
+    // One of two equal files stays. When another rule throws the original away, that is its copy: the list must not say that both go.
+    let thrown: HashSet<String> = out.steps.iter().filter(|s| matches!(s.dest, Dest::Recycle) && s.kept.is_none()).map(|s| norm(&s.source)).collect();
+    out.steps.retain(|s| s.kept.as_ref().is_none_or(|k| !thrown.contains(&norm(k))));
     out
 }
 
@@ -528,6 +531,17 @@ mod tests {
         // the rule went by something else: nothing is promised
         let p = run(&[rule(1, "Pictures", vec![ext(&["jpg"])], Action::Recycle)], &[f], &[]);
         assert_eq!(p.steps[0].kept, None);
+    }
+
+    #[test]
+    #[cfg_attr(not(windows), ignore = "Windows paths and APIs; a Unix test comes when the Mac port uses this")]
+    fn a_copy_stays_when_its_original_is_thrown_away() {
+        let mut f = file(DL, "a (1).jpg");
+        f.copy_of = Some(Path::new(DL).join("a.jpg"));
+        let starts = |text: &str| Condition::Name { op: NameOp::StartsWith, text: text.into() };
+        let rules = [rule(1, "Old", vec![starts("a.")], Action::Recycle), rule(2, "Copies", vec![Condition::Copy], Action::Recycle)];
+        let p = run(&rules, &[f, file(DL, "a.jpg")], &[]);
+        assert_eq!(moved(&p), [(Path::new(DL).join("a.jpg").to_string_lossy().into_owned(), "<bin>".to_string())]);
     }
 
     #[test]

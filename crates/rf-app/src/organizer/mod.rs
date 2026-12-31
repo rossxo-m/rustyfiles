@@ -211,7 +211,7 @@ pub fn now_ms() -> i64 {
 /// Whether this is a further part of a split archive (`x.r00`, `x.z01`, `x.7z.002`). They go where the archive goes: one of a set alone
 /// cannot be unpacked.
 fn is_part(ext: &str) -> bool {
-    let digits = ext.strip_prefix(['r', 'z']).unwrap_or(ext);
+    let digits = ext.strip_prefix(['r', 's', 'z']).unwrap_or(ext);
     ext.len() == 3 && digits.len() >= 2 && digits.bytes().all(|b| b.is_ascii_digit())
 }
 
@@ -481,8 +481,9 @@ fn clean_up_rules(file: &RulesFile, dir: &Path, ready: Vec<Rule>) -> Vec<Rule> {
     rules
 }
 
+/// (by what it looks for as well: the name can be changed, and is another one in another language)
 fn has_rule_like(file: &RulesFile, r: &Rule) -> bool {
-    file.rules.iter().any(|own| own.name == r.name && norm(&own.folder) == norm(&r.folder))
+    file.rules.iter().any(|own| (own.name == r.name || own.conditions == r.conditions) && norm(&own.folder) == norm(&r.folder))
 }
 
 /// Puts the ready-made clean-up into the user's own rules, after those that are there, to be changed like any other. Rules of the
@@ -751,21 +752,33 @@ pub(crate) fn undo_run(rec: Record, mut replay: crate::undo::OrganizerReplay, on
     }, on_done);
 }
 
-/// Redo of a run (after an undo): the same moves, the same files to the Recycle Bin.
+/// Redo of a run (after an undo): the same files to the Recycle Bin, the same moves. In that order, as in the run itself: a move can take
+/// away the original a copy is compared with.
 pub fn redo_run(rec: Record, cx: &mut App) {
     let mut replay = crate::undo::OrganizerReplay::keyboard();
     crate::status_center::start(cx, t!("Yineleniyor: dosya düzenleme").to_string(), move |tracker| {
-        let r = rf_win::organize::redo_moves(&rec);
-        replay.done = r.done;
-        let mut problems = r.failed.len();
+        let cancel = || tracker.cancel.load(std::sync::atomic::Ordering::Relaxed);
         let mut present: Vec<PathBuf> = rec.recycled.iter().map(|(orig, _)| orig.clone()).filter(|p| rf_win::organize::exists(p)).collect();
-        problems += rec.recycled.len() - present.len();
-        let others = replay.leave_others(&mut present);
-        let result = if present.is_empty() { Ok(true) } else { rf_win::fileops::delete_tracked(&present, false, tracker.clone()) };
-        replay.done.recycled = tracker.results.lock().unwrap().clone();
-        if !result? {
+        // (what went because its content is there a second time goes again only while it is)
+        present.retain(|p| match rec.kept.iter().find(|(f, _)| norm(f) == norm(p)) {
+            Some((_, kept)) => rf_win::organize::is_elsewhere(p, kept, unpacked::folder_of, &cancel),
+            None => true,
+        });
+        if cancel() {
             return Ok(false);
         }
+        let mut problems = rec.recycled.len() - present.len();
+        let others = replay.leave_others(&mut present);
+        let result = if present.is_empty() { Ok(true) } else { rf_win::fileops::delete_tracked(&present, false, tracker.clone()) };
+        let recycled = tracker.results.lock().unwrap().clone();
+        if matches!(result, Ok(false)) {
+            replay.done = Record { token: rec.token, recycled, kept: rec.kept, ..Record::default() };
+            return Ok(false);
+        }
+        let r = rf_win::organize::redo_moves(&rec);
+        problems += r.failed.len();
+        replay.done = Record { recycled, ..r.done };
+        result?;
         if let Some(why) = others {
             anyhow::bail!(why);
         }

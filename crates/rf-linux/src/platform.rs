@@ -5308,6 +5308,7 @@ pub mod organize {
         pub token: u64,
         pub moves: Vec<(PathBuf, PathBuf)>,
         pub recycled: Vec<(PathBuf, PathBuf)>,
+        pub kept: Vec<(PathBuf, PathBuf)>,
         pub created_dirs: Vec<PathBuf>,
     }
     impl Record {
@@ -5333,6 +5334,7 @@ pub mod organize {
         pub fn manual(now_ms: i64) -> Self { Self { automatic: false, cap: usize::MAX, now_ms, unpacked: |_, _| None } }
         pub fn automatic(now_ms: i64) -> Self { Self { automatic: true, cap: AUTO_CAP, ..Self::manual(now_ms) } }
     }
+    pub fn is_elsewhere(_source: &Path, _kept: &Path, _unpacked: UnpackedIn, _cancelled: &dyn Fn() -> bool) -> bool { false }
     pub fn size_here(p: &Path) -> Option<u64> {
         std::fs::symlink_metadata(p).ok().filter(|m| m.is_file()).map(|m| m.len())
     }

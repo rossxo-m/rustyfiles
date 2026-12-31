@@ -8,7 +8,8 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use futures::StreamExt;
@@ -112,7 +113,9 @@ struct Auto {
     wants: Vec<Want>,
     watches: Vec<Watch>,
     pending: HashMap<String, Pending>,
-    running: HashSet<String>,
+    /// The folders whose files are being looked at or put away, each with what ends the look: it can read gigabytes (an archive against
+    /// its unpacked files).
+    running: HashMap<String, Arc<AtomicBool>>,
     produced: VecDeque<(Instant, String)>,
     /// Rules already complained about this session (a loop, a broken rule).
     warned: HashSet<u32>,
@@ -184,6 +187,7 @@ pub fn sync(cx: &mut App) {
         a.wants = wants;
         a.watches = watches;
         a.pending.retain(|k, _| a.wants.iter().any(|w| &w.key == k));
+        a.running.iter().filter(|(k, _)| !a.wants.iter().any(|w| &w.key == *k)).for_each(|(_, stop)| stop.store(true, Ordering::Relaxed));
     });
 }
 
@@ -197,7 +201,7 @@ fn on_msg(msg: Msg, cx: &mut App) {
         return;
     }
     a.pending.entry(key.clone()).or_default().merge(msg);
-    if !a.running.contains(&key) {
+    if !a.running.contains_key(&key) {
         kick(&key, cx);
     }
 }
@@ -207,7 +211,8 @@ fn kick(key: &str, cx: &mut App) {
     let a = cx.global_mut::<Auto>();
     let Some(want) = a.wants.iter().find(|w| w.key == key).cloned() else { return };
     let Some(p) = a.pending.remove(key).filter(|p| !p.is_empty()) else { return };
-    a.running.insert(key.to_string());
+    let stop = Arc::new(AtomicBool::new(false));
+    a.running.insert(key.to_string(), stop.clone());
     a.produced.retain(|(at, _)| at.elapsed() < PRODUCED_FOR);
     let skip: HashSet<String> = a.produced.iter().map(|(_, n)| n.clone()).collect();
     let rules: Vec<Rule> = super::rules_of_folder(&super::state(cx).file, &want.folder);
@@ -215,13 +220,14 @@ fn kick(key: &str, cx: &mut App) {
     let attempt = p.attempt;
     let protected = super::protected();
     let task = cx.background_spawn({
-        let rules = rules.clone();
-        async move { super::make_plan(&rules, &source, &skip, &protected, &|| false) }
+        let (rules, stop) = (rules.clone(), stop.clone());
+        async move { super::make_plan(&rules, &source, &skip, &protected, &|| stop.load(Ordering::Relaxed)) }
     });
     let key = key.to_string();
     cx.spawn(async move |cx| {
         let plan = task.await;
-        cx.update(|cx| after_plan(key, want, rules, plan, attempt, cx));
+        // (the rules were switched off meanwhile: what the plan has by now is not wanted any more)
+        cx.update(|cx| if stop.load(Ordering::Relaxed) { done(&key, cx) } else { after_plan(key, want, rules, plan, attempt, cx) });
     })
     .detach();
 }

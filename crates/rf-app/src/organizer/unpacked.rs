@@ -3,6 +3,7 @@
 //! WHY the content and not the size alone: two scans of one page size are the same size, a file can be changed without getting longer, and
 //! an unpacker that was stopped can leave a file at its full length with nothing in it. The archive then has the only good one.
 
+use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 
 use rf_archive::ArchiveEntry;
@@ -11,7 +12,15 @@ use rf_core::organize::FileFact;
 /// What systems leave in an archive by themselves. Unpackers leave it out, and nobody misses it.
 fn is_litter(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path).to_lowercase();
-    path.starts_with("__MACOSX/") || matches!(&*name, ".ds_store" | "thumbs.db" | "desktop.ini")
+    matches!(&*name, ".ds_store" | "thumbs.db" | "desktop.ini")
+}
+
+/// The file `__MACOSX/a/._b.txt` holds a Mac's notes about: `a/b.txt`.
+fn noted_about(path: &str) -> Option<String> {
+    let path = path.strip_prefix("__MACOSX/")?;
+    let (dir, name) = path.rsplit_once('/').map_or(("", path), |(d, n)| (d, n));
+    let name = name.strip_prefix("._")?;
+    Some(if dir.is_empty() { name.to_string() } else { format!("{dir}/{name}") })
 }
 
 /// The archives worth opening for this: one file each (a part of a split set says nothing about the others), and none that is
@@ -32,9 +41,13 @@ fn worth_a_look(f: &FileFact) -> bool {
     name.ends_with(".7z") || ([".tar", ".tar.gz", ".tgz", ".tar.xz", ".tar.bz2", ".tar.zst"].iter().any(|s| name.ends_with(s)) && f.size <= TAR_MAX)
 }
 
-/// Whether this member has to be on the disk for the archive to be unpacked.
-fn counts(e: &ArchiveEntry) -> bool {
-    !e.is_dir && !is_litter(&e.path)
+/// The members that have to be on the disk for the archive to be unpacked.
+///
+/// A Mac's notes are not among them, but only beside a file with something in it: an old Mac font is an empty file, and all of the font is
+/// in the notes. Anything else in `__MACOSX` was put there by somebody.
+fn that_count(entries: &[(ArchiveEntry, Option<u32>)]) -> Vec<&(ArchiveEntry, Option<u32>)> {
+    let with_content: HashSet<&str> = entries.iter().filter(|(e, _)| e.is_dir || e.size > 0).map(|(e, _)| e.path.trim_end_matches('/')).collect();
+    entries.iter().filter(|(e, _)| !e.is_dir && !is_litter(&e.path) && !noted_about(&e.path).is_some_and(|f| with_content.contains(&*f))).collect()
 }
 
 /// A link is no file to compare, and a name that leaves the folder was never written as it stands. (Such a name is not even looked for:
@@ -46,7 +59,7 @@ fn is_plain(e: &ArchiveEntry) -> bool {
 /// The folder all files of the archive are in: the one named after it, or the archive's own folder ("Extract here", or a
 /// folder that was inside it). `size_of` gives a file's size, None when there is no such file, and `sum_of` its checksum.
 fn folder_with_all(archive: &Path, entries: &[(ArchiveEntry, Option<u32>)], size_of: &dyn Fn(&Path) -> Option<u64>, sum_of: &dyn Fn(&Path) -> Option<u32>) -> Option<PathBuf> {
-    let files: Vec<&(ArchiveEntry, Option<u32>)> = entries.iter().filter(|(e, _)| counts(e)).collect();
+    let files = that_count(entries);
     if files.is_empty() || !files.iter().all(|(e, _)| is_plain(e)) {
         return None;
     }
@@ -73,7 +86,9 @@ pub fn folder_of(archive: &Path, cancelled: &dyn Fn() -> bool) -> Option<PathBuf
     let size_of = rf_win::organize::size_here;
     let here = archive.parent()?;
     let named = here.join(crate::ops::archive_stem(archive));
-    let mut is_somewhere = |e: &ArchiveEntry| !counts(e) || is_plain(e) && [&*named, here].iter().any(|dir| size_of(&dir.join(&e.path)) == Some(e.size));
+    // (a first look at each as it comes; what a Mac's notes are worth is told once all of it is known)
+    let may_be_missing = |e: &ArchiveEntry| e.is_dir || is_litter(&e.path) || noted_about(&e.path).is_some();
+    let mut is_somewhere = |e: &ArchiveEntry| may_be_missing(e) || is_plain(e) && [&*named, here].iter().any(|dir| size_of(&dir.join(&e.path)) == Some(e.size));
     let entries = rf_archive::checksums(archive, cancelled, &mut is_somewhere).ok()??;
     folder_with_all(archive, &entries, &size_of, &|p| rf_archive::checksum_of_file(p, cancelled).ok())
 }
@@ -164,6 +179,19 @@ mod tests {
     fn what_macs_and_windows_add_by_themselves_is_not_missed() {
         let e = [file("a.txt", 1), file("__MACOSX/._a.txt", 9), file(".DS_Store", 9), file("sub/Thumbs.db", 9)];
         assert_eq!(look(&e, &[("pack/a.txt", 1)]), Some(Path::new("dl").join("pack")));
+        let e = [file("sub/", 0), file("sub/a.txt", 1), file("__MACOSX/._sub", 9), file("__MACOSX/sub/._a.txt", 9)];
+        assert_eq!(look(&e, &[("pack/sub/a.txt", 1)]), Some(Path::new("dl").join("pack")));
+    }
+
+    #[test]
+    fn what_only_the_mac_folder_of_an_archive_holds_is_missed() {
+        let disk = [("pack/a.txt", 1), ("pack/Font", 0)];
+        assert_eq!(look(&[file("a.txt", 1), file("__MACOSX/notes.pdf", 9)], &disk), None);
+        assert_eq!(look(&[file("a.txt", 1), file("__MACOSX/._gone.txt", 9)], &disk), None, "notes about no file");
+        // an old Mac font: the file is empty, the font is in the notes
+        let font = [file("a.txt", 1), file("Font", 0), file("__MACOSX/._Font", 9000)];
+        assert_eq!(look(&font, &disk), None);
+        assert_eq!(look(&font, &[("pack/a.txt", 1), ("pack/Font", 0), ("pack/__MACOSX/._Font", 9000)]), Some(Path::new("dl").join("pack")));
     }
 
     #[test]
