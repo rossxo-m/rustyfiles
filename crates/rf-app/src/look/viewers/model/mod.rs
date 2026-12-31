@@ -36,6 +36,9 @@ fn thumbnail(data: &[u8]) -> Option<Bgra> {
     None
 }
 
+/// The types read here.
+pub const EXTENSIONS: [&str; 10] = ["obj", "ply", "stl", "fbx", "gltf", "glb", "usd", "usda", "abc", "blend"];
+
 enum Asset { Geometry(Mesh), Picture(Bgra) }
 
 fn read(path: &Path, ext: &str) -> anyhow::Result<Asset> {
@@ -59,6 +62,20 @@ fn read(path: &Path, ext: &str) -> anyhow::Result<Asset> {
     Ok(Asset::Geometry(Mesh::read(path,ext,&bytes)?))
 }
 
+/// The model as a thumbnail, its longer side at most `size`: the view it opens with, without the empty border. Called in the thumbnail
+/// helper's process, for files nobody opened (see `video_thumb_helper`): a model that takes long to read keeps its icon.
+#[cfg(windows)]
+pub fn tile(path: &Path, size: u32) -> Option<Bgra> {
+    const READ_MAX: u64 = 48 << 20;
+    if std::fs::metadata(path).ok()?.len() > READ_MAX { return None; }
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    let picture = match read(path, &ext).ok()? {
+        Asset::Geometry(mesh) => raster::draw(&mesh, Camera::default()),
+        Asset::Picture(p) => p,
+    };
+    raster::shrunk(&picture, size)
+}
+
 #[derive(Default)]
 pub struct ModelViewer(Option<Entity<Model>>);
 
@@ -70,7 +87,7 @@ impl Viewer for ModelViewer {
         let text = looks_like_text(&f.head);
         if f.ext == "obj" && !text || f.ext == "abc" && text { return false; }
         // (a usd that is not text stays with F3D, `crate::f3d`)
-        f.is_file() && !f.head.starts_with(b"PXR-USDC") && matches!(f.ext.as_str(),"obj"|"ply"|"stl"|"fbx"|"gltf"|"glb"|"usd"|"usda"|"abc"|"blend")
+        f.is_file() && !f.head.starts_with(b"PXR-USDC") && EXTENSIONS.contains(&f.ext.as_str())
     }
     fn prepare(&mut self, f: &Probe, cx: &mut App) -> Prepared {
         let (path, ext) = (f.path.clone(), f.ext.clone());

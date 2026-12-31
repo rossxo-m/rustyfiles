@@ -68,3 +68,37 @@ pub fn draw(mesh: &Mesh, cam: Camera) -> Bgra {
     }
     Bgra { width: W as u32, height: H as u32, data }
 }
+
+/// The part of a picture that has something in it, at most `size` on its longer side; `None` for an empty one. Each point is the mean of
+/// the points it stands for, the empty ones counted in how much it covers and not in its colour (which would darken every edge).
+#[cfg(windows)]
+pub fn shrunk(p: &Bgra, size: u32) -> Option<Bgra> {
+    let (w, h) = (p.width as usize, p.height as usize);
+    let filled = |x: usize, y: usize| p.data[(y*w+x)*4+3] != 0;
+    let top = (0..h).find(|&y| (0..w).any(|x| filled(x,y)))?;
+    let bottom = (0..h).rfind(|&y| (0..w).any(|x| filled(x,y)))?;
+    let left = (0..w).find(|&x| (top..=bottom).any(|y| filled(x,y)))?;
+    let right = (0..w).rfind(|&x| (top..=bottom).any(|y| filled(x,y)))?;
+    let (cw, ch) = (right-left+1, bottom-top+1);
+    let scale = (size as f64/cw.max(ch) as f64).min(1.);
+    let (tw, th) = (((cw as f64*scale) as usize).max(1), ((ch as f64*scale) as usize).max(1));
+    let mut data = Vec::with_capacity(tw*th*4);
+    for y in 0..th {
+        let ys = top+y*ch/th..top+((y+1)*ch).div_ceil(th);
+        for x in 0..tw {
+            let xs = left+x*cw/tw..left+((x+1)*cw).div_ceil(tw);
+            let mut sum = [0usize; 4];
+            for j in ys.clone() {
+                for i in xs.clone() {
+                    let c = &p.data[(j*w+i)*4..][..4];
+                    let a = usize::from(c[3]);
+                    for k in 0..3 { sum[k] += usize::from(c[k])*a; }
+                    sum[3] += a;
+                }
+            }
+            let alpha = sum[3].max(1);
+            data.extend([sum[0]/alpha, sum[1]/alpha, sum[2]/alpha, sum[3]/(ys.len()*xs.len())].map(|v| v as u8));
+        }
+    }
+    Some(Bgra { width: tw as u32, height: th as u32, data })
+}

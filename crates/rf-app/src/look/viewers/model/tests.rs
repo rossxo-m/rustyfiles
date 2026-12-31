@@ -139,3 +139,21 @@ fn model_usd_says_which_axis_is_up() {
     assert_eq!(tall(&read("upAxis = \"Z\""),1),1.);
     assert_eq!(tall(&read("upAxis = \"Y\""),1),0.);
 }
+
+#[cfg(windows)]
+#[test]
+fn model_tile_is_the_model_without_its_empty_border() {
+    let path = std::env::temp_dir().join(format!("rf-model-tile-{}.STL",std::process::id()));
+    std::fs::write(&path,"solid a\nvertex 0 0 0\nvertex 1 0 0\nvertex 0 0 2\nendsolid").unwrap();
+    let tile = tile(&path,64).unwrap();
+    assert_eq!(tile.width.max(tile.height),64);
+    assert_eq!(tile.data.len(),(tile.width*tile.height*4) as usize);
+    // something of it reaches each of the four sides
+    let (w,h) = (tile.width as usize,tile.height as usize);
+    let filled = |x: usize,y: usize| tile.data[(y*w+x)*4+3] != 0;
+    assert!((0..w).any(|x| filled(x,0)) && (0..w).any(|x| filled(x,h-1)) && (0..h).any(|y| filled(0,y)) && (0..h).any(|y| filled(w-1,y)));
+    // what a compiler writes has the same ending as a model, and keeps its icon
+    std::fs::write(&path,b"\x64\x86\x02\0").unwrap();
+    assert!(super::tile(&path,64).is_none());
+    std::fs::remove_file(&path).unwrap();
+}

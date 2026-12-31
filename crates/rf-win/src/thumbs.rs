@@ -65,9 +65,21 @@ pub fn is_online_only_path(path: &Path) -> bool {
 /// Picture types that Windows has no thumbnails for: a folder of renders and textures showed nothing but icons.
 const OWN_PICTURES: [&str; 8] = ["exr", "hdr", "tga", "qoi", "pbm", "pgm", "ppm", "pnm"];
 
+/// 3D models, which Windows 11 has no thumbnails for either. The program draws them (this crate has no reader for them).
+const MODELS: [&str; 7] = ["obj", "stl", "ply", "glb", "gltf", "fbx", "blend"];
+
+fn has_ext(path: &Path, of: &[&str]) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| of.iter().any(|x| e.eq_ignore_ascii_case(x)))
+}
+
 /// Whether a file of this name is one of them.
 pub fn is_own_picture(path: &Path) -> bool {
-    path.extension().and_then(|e| e.to_str()).is_some_and(|e| OWN_PICTURES.iter().any(|x| e.eq_ignore_ascii_case(x)))
+    has_ext(path, &OWN_PICTURES) || is_model(path)
+}
+
+/// Whether a file of this name is a 3D model whose thumbnail the program draws.
+pub fn is_model(path: &Path) -> bool {
+    has_ext(path, &MODELS)
 }
 
 /// A maker of their thumbnails in a process of its own, which the program registers.
@@ -84,7 +96,7 @@ pub fn set_outside_picture(f: fn(&Path, u32) -> Option<Bgra>) {
 /// Such a file's thumbnail made in this process, for the helper that is asked by [`set_outside_picture`]'s maker; `None` for a file of
 /// any other type. Blocking.
 pub fn own_picture_here(path: &Path, size: u32) -> Option<Bgra> {
-    is_own_picture(path).then(|| crate::look::decode::own_picture_thumbnail(path, size)).flatten()
+    has_ext(path, &OWN_PICTURES).then(|| crate::look::decode::own_picture_thumbnail(path, size)).flatten()
 }
 
 /// A picture's bytes (JPEG, PNG) as a thumbnail, its longer side at most `size`: the cover inside a video, for the same helper.
@@ -101,7 +113,7 @@ pub fn picture_of_bytes(bytes: &[u8], size: u32) -> Option<Bgra> {
 /// showed its picture.
 pub fn has_provider(ext: &str) -> bool {
     static KNOWN: Mutex<Option<std::collections::HashMap<String, bool>>> = Mutex::new(None);
-    if OWN_PICTURES.contains(&ext) {
+    if OWN_PICTURES.contains(&ext) || MODELS.contains(&ext) {
         return true;
     }
     if ext.is_empty() || ext.len() > 32 || !ext.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '+' | '~')) {

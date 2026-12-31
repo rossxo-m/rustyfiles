@@ -97,6 +97,7 @@ pub fn run() -> i32 {
         let work = || match place {
             Some(place) => frame(&mut converters, &mut held, &path, size, place),
             None if shell => rf_win::thumbs::shell_picture_here(&path, size),
+            None if rf_win::thumbs::is_model(&path) => crate::look::viewers::model::tile(&path, size),
             None if crate::video_thumb::is_for_picture(&path) => rf_win::thumbs::own_picture_here(&path, size),
             None => make(&mut converters, &path, size),
         };

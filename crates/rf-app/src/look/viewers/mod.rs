@@ -17,7 +17,7 @@ pub mod hex;
 pub mod image;
 pub mod info;
 pub mod markdown;
-mod model;
+pub(crate) mod model;
 pub mod pdf;
 pub mod rd_video;
 pub mod text;
