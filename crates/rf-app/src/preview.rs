@@ -2246,13 +2246,7 @@ impl Preview {
                 }
                 let mut head = [0u8; 8];
                 let n = std::fs::File::open(&p).and_then(|mut f| std::io::Read::read(&mut f, &mut head)).unwrap_or(0);
-                let md = rf_win::docs::kind_of(&ext, &head[..n])
-                    .and_then(|kind| rf_win::docs::read(&p, kind, &|s| crate::i18n::t(s).to_string()).ok())
-                    .map(|doc| match doc {
-                        rf_win::docs::Doc::Markdown(md) => md,
-                        rf_win::docs::Doc::Html(html) => crate::look::viewers::markdown::html_page_as_text(&html),
-                    })
-                    .map(|md| PreviewText::Office(md.into()));
+                let md = rf_win::docs::kind_of(&ext, &head[..n]).and_then(|kind| document_text(&p, kind));
                 (true, downloaded, md)
             });
             let p = path.clone();
@@ -2425,10 +2419,70 @@ impl Preview {
                         cx.notify();
                     });
                 }));
+            } else if !in_archive && shown_by_nothing_else(path, e) {
+                let path = path.clone();
+                let (p2, ext) = (path.clone(), e.ext.to_string());
+                // (words picked out of a sound file say nothing about it)
+                let guess = icons::category(e) == Category::Other;
+                let read = cx.background_spawn(async move { what_is_inside(&p2, &ext, guess, dark) });
+                self._task = Some(cx.spawn(async move |this, cx| {
+                    let Some((text, spans)) = read.await else { return };
+                    let _ = this.update(cx, |v, cx| {
+                        v.text = Some((path.clone(), text));
+                        v.spans = spans.map(|s| (path, std::sync::Arc::new(s)));
+                        cx.notify();
+                    });
+                }));
             }
         }
         cx.notify();
     }
+}
+
+/// Whether nothing in the pane shows what is in the file: it is no picture, video or model with a thumbnail, no sound, no
+/// archive with a list of its files, no program. Its name says no more than that; its bytes are asked next (`what_is_inside`).
+fn shown_by_nothing_else(path: &Path, e: &Entry) -> bool {
+    !e.is_dir()
+        && e.size > 0
+        && !e.is_cloud_placeholder()
+        && !is_text_like(e)
+        && !is_office_doc(e)
+        && !matches!(icons::category(e), Category::Image | Category::Video | Category::Pdf | Category::Executable)
+        // (a MIDI file is a list of notes, which nothing here plays)
+        && (icons::category(e) != Category::Audio || &*e.ext == "mid")
+        && !rf_win::design::is_design_ext(&e.ext)
+        && !crate::archive_view::is_browsable(path)
+        && !crate::look::viewers::model::EXTENSIONS.contains(&&*e.ext)
+}
+
+/// What is in a file of a type with no preview of its own: a document or a music file as `rf_win::docs` reads it, a text whatever its name
+/// is, and with `guess` what can still be told of any other. Not for a type Windows has a preview for: that one is shown instead.
+///
+/// WHY: such a file showed its icon and its size here, although DirectLook could read many of them. Blocking.
+fn what_is_inside(path: &Path, ext: &str, guess: bool, dark: bool) -> Option<(PreviewText, Option<crate::look::viewers::text::Spans>)> {
+    if !ext.is_empty() && matches!(rf_win::preview_host::lookup_handler(path), rf_win::preview_host::HandlerLookup::Found(_)) {
+        return None;
+    }
+    let head = rf_win::docs::head(path).ok()?;
+    if let Some(kind) = rf_win::docs::kind_of(ext, &head) {
+        return document_text(path, kind).map(|t| (t, None));
+    }
+    if crate::look::viewer::looks_like_text(&head) {
+        let text = rf_core::textload::break_long_lines(read_text_head(path)?, TEXT_LINE_LIMIT);
+        let spans = crate::look::viewers::text::syntax_highlight(path, &text, dark);
+        return Some((PreviewText::Plain(text.into()), spans));
+    }
+    let told = guess.then(|| rf_win::docs::describe(path, &|s| crate::i18n::t(s).to_string()).ok())??;
+    (!told.is_empty()).then(|| (PreviewText::Office(told.into()), None))
+}
+
+/// A file as `rf_win::docs` reads it. Blocking.
+fn document_text(path: &Path, kind: rf_win::docs::Kind) -> Option<PreviewText> {
+    let md = match rf_win::docs::read(path, kind, &|s| crate::i18n::t(s).to_string()).ok()? {
+        rf_win::docs::Doc::Markdown(md) => md,
+        rf_win::docs::Doc::Html(html) => crate::look::viewers::markdown::html_page_as_text(&html),
+    };
+    Some(PreviewText::Office(md.into()))
 }
 
 impl Preview {
@@ -4131,5 +4185,54 @@ mod waveform_layout_tests {
         let (bars, _, bar_w) = waveform_layout(2.0, 150).unwrap();
         assert_eq!(bars, 1);
         assert!(bar_w >= 1.0);
+    }
+}
+
+#[cfg(test)]
+mod inside_tests {
+    use super::{PreviewText, shown_by_nothing_else, what_is_inside};
+
+    fn entry(name: &str) -> rf_core::Entry {
+        rf_core::Entry::new(name, rf_core::EntryKind::File, 10, 0, 0, 0)
+    }
+
+    #[test]
+    fn only_a_file_without_a_preview_is_looked_into() {
+        let looked = |name: &str| shown_by_nothing_else(std::path::Path::new(name), &entry(name));
+        for name in ["song.flp", "lead.fxp", "beat.mid", "book.epub", "data.xyz", "no-extension", "pad.serumpreset"] {
+            assert!(looked(name), "{name}");
+        }
+        for name in ["a.png", "a.mp4", "a.mp3", "a.pdf", "a.exe", "a.zip", "a.txt", "a.rs", "a.docx", "a.glb"] {
+            assert!(!looked(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_file_of_any_type_says_something_of_itself() {
+        let dir = std::env::temp_dir().join(format!("rf-inside-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let inside = |name: &str, bytes: &[u8]| {
+            let path = dir.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            what_is_inside(&path, &entry(name).ext, true, false).map(|(t, _)| match t {
+                PreviewText::Plain(t) => format!("text: {t}"),
+                PreviewText::Office(t) => format!("summary: {t}"),
+                PreviewText::Markdown(_) => "markdown".into(),
+            })
+        };
+        // text by its contents, with a name nobody knows or none
+        assert_eq!(inside("notes.rf-no-such-type", b"plain words").as_deref(), Some("text: plain words"));
+        assert_eq!(inside("notes", b"plain words").as_deref(), Some("text: plain words"));
+        // a preset, though its extension is wrong
+        let mut preset = vec![0u8; 60];
+        preset[..4].copy_from_slice(b"CcnK");
+        preset[8..12].copy_from_slice(b"FPCh");
+        preset[16..20].copy_from_slice(b"syl1");
+        preset[28..36].copy_from_slice(b"Big Lead");
+        assert!(inside("lead.rf-no-such-type", &preset).is_some_and(|t| t.contains("Big Lead") && t.contains("Sylenth1")));
+        // and what is left has its words
+        assert!(inside("a.rf-no-such-type", b"\0\0\x01Analog Strings\0\0\x02").is_some_and(|t| t.starts_with("summary: ") && t.contains("Analog Strings")));
+        assert_eq!(inside("b.rf-no-such-type", &[0, 0, 1, 2, 3]), None);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

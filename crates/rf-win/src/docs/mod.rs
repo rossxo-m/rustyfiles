@@ -1,11 +1,13 @@
 //! Documents read into something the previewer can draw without the program that made them:
 //! Word, Excel and PowerPoint files (docx, xlsx, pptx), OpenDocument text, RTF and HTML become
 //! Markdown or cleaned HTML; SQLite databases, crash dumps and prefetch files (see [`binary`])
-//! become a Markdown summary. Text and structure only: no fonts, pictures or
-//! page layout. Pure parsing, off the UI thread.
+//! become a Markdown summary, and so do music projects, MIDI files and presets (see [`studio`]). Text and structure only: no fonts,
+//! pictures or page layout. Pure parsing, off the UI thread.
 
 pub mod binary;
 mod kindle;
+pub mod studio;
+mod unknown;
 
 use std::io::Read;
 use std::path::Path;
@@ -36,6 +38,8 @@ pub enum Kind {
     Sqlite,
     Minidump,
     Prefetch,
+    /// A project, preset, SoundFont or MIDI file.
+    Music(studio::Format),
 }
 
 /// Gives a label of a summary in the user's language (the labels are our Turkish texts).
@@ -58,8 +62,18 @@ pub fn kind_of(ext: &str, head: &[u8]) -> Option<Kind> {
         "pf" if head.starts_with(b"MAM") || head.get(4..8) == Some(b"SCCA") => Some(Kind::Prefetch),
         _ if head.starts_with(b"SQLite format 3\0") => Some(Kind::Sqlite),
         _ if head.starts_with(b"MDMP") => Some(Kind::Minidump),
-        _ => None,
+        _ => studio::format_of(ext, head).map(Kind::Music),
     }
+}
+
+/// The first bytes of a file, as many as [`kind_of`] and `rf_core::filetype` look at.
+pub fn head(path: &Path) -> Result<Vec<u8>> {
+    read_limited(path, rf_core::filetype::HEAD as u64)
+}
+
+/// A summary of a file that is of no [`Kind`]: what its first bytes say it is, and the words in it. Empty when there is neither.
+pub fn describe(path: &Path, tr: Tr) -> Result<String> {
+    unknown::describe(path, tr)
 }
 
 /// Reads the file as its kind.
@@ -84,6 +98,7 @@ pub fn read(path: &Path, kind: Kind, tr: Tr) -> Result<Doc> {
         Kind::Sqlite => Doc::Markdown(binary::sqlite(path, tr)?),
         Kind::Minidump => Doc::Markdown(binary::minidump(path, tr)?),
         Kind::Prefetch => Doc::Markdown(binary::prefetch(path, tr)?),
+        Kind::Music(format) => Doc::Markdown(studio::read(path, format, tr)?),
     })
 }
 

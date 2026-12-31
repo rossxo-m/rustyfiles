@@ -6,6 +6,7 @@ pub mod addrcmd;
 pub mod elf;
 pub mod entry;
 pub mod filediff;
+pub mod filetype;
 pub mod format;
 pub mod history;
 pub mod hotkey;

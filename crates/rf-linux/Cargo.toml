@@ -25,6 +25,7 @@ serde_json.workspace = true
 libc.workspace = true
 # the document previews (docs), shared with rf-win
 zip.workspace = true
+flate2.workspace = true
 roxmltree = "0.20"
 encoding_rs = "0.8"
 # SFTP (sftp.rs, issue 1379): the Windows build's own, pure Rust; the same crates and features as rf-win

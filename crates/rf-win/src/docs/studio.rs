@@ -760,3 +760,222 @@ fn json(v: &Value, s: &mut Summary) {
         s.fact(label, found.join(" · "));
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn told(f: impl FnOnce(&mut Summary)) -> String {
+        let mut s = Summary { tr: &|s| s.to_string(), facts: Vec::new(), lists: String::new() };
+        f(&mut s);
+        s.finish()
+    }
+
+    /// The summary of a file with these bytes, through the way the app takes; `None` when it is no music file or cannot be read.
+    fn summary(name: &str, bytes: &[u8]) -> Option<String> {
+        let path = std::env::temp_dir().join(format!("rf-studio-{}-{name}", std::process::id()));
+        std::fs::write(&path, bytes).unwrap();
+        let format = format_of(name.rsplit('.').next().unwrap(), bytes);
+        let got = format.and_then(|f| read(&path, f, &|s| s.to_string()).ok());
+        let _ = std::fs::remove_file(&path);
+        got
+    }
+
+    fn wide(s: &str) -> Vec<u8> {
+        s.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect()
+    }
+
+    /// One event of an FL Studio file.
+    fn event(id: u8, value: &[u8]) -> Vec<u8> {
+        let mut out = vec![id];
+        if id >= 192 {
+            let mut n = value.len();
+            while n > 0x7f {
+                out.push((n & 0x7f) as u8 | 0x80);
+                n >>= 7;
+            }
+            out.push(n as u8);
+        }
+        out.extend(value);
+        out
+    }
+
+    fn flp(events: &[Vec<u8>]) -> Vec<u8> {
+        let data = events.concat();
+        [&b"FLhd\x06\0\0\0\0\0\x02\0\x60\0FLdt"[..], &(data.len() as u32).to_le_bytes(), &data].concat()
+    }
+
+    fn wrapped(name: &str, vendor: &str) -> Vec<u8> {
+        let piece = |id: u32, v: &[u8]| [&id.to_le_bytes()[..], &(v.len() as u64).to_le_bytes(), v].concat();
+        [&12u32.to_le_bytes()[..], &piece(1, &[0; 200]), &piece(54, name.as_bytes()), &piece(56, vendor.as_bytes())].concat()
+    }
+
+    #[test]
+    fn an_fl_studio_project_says_its_tempo_plugins_and_samples() {
+        let file = flp(&[
+            event(199, b"24.1.1.4285\0"),
+            event(156, &140_500u32.to_le_bytes()),
+            event(17, &[3]),
+            event(18, &[4]),
+            event(194, &wide("Night | Drive")),
+            event(64, &[0, 0]),
+            event(201, &wide("Fruity Wrapper")),
+            event(213, &wrapped("Serum", "Xfer Records")),
+            event(203, &wide("Lead")),
+            event(64, &[1, 0]),
+            event(201, &wide("")),
+            event(196, &wide(r"%FLStudioFactoryData%\Data\Patches\Packs\Kick 01.wav")),
+            event(203, &wide("Kick")),
+            event(99, &[0, 0]),
+            event(201, &wide("Fruity Wrapper")),
+            event(213, &wrapped("Serum", "Xfer Records")),
+            event(201, &wide("Fruity Limiter")),
+            event(203, &wide("Not a channel")),
+            event(213, &[7; 300]),
+        ]);
+        let got = summary("a.flp", &file).unwrap();
+        for line in ["| Yapıldığı program | FL Studio 24.1.1.4285 |", "| Tempo | 140.5 BPM |", "| Ölçü birimi | 3/4 |", r"| Başlık | Night \| Drive |", "- Serum (Xfer Records) ×2", "- Fruity Limiter\n", "## Kanallar · 2", "- Lead\n- Kick\n", "- Kick 01.wav"] {
+            assert!(got.contains(line), "{line}: {got}");
+        }
+        assert!(!got.contains("Not a channel"), "{got}");
+        // cut anywhere, it says what came before and does not end the program
+        for n in 0..file.len() {
+            let _ = summary("cut.flp", &file[..n]);
+        }
+    }
+
+    #[test]
+    fn an_old_fl_studio_project_has_its_texts_in_one_byte_a_letter() {
+        let got = summary("old.flp", &flp(&[event(199, b"9.0.0\0"), event(194, b"Caf\xe9\0")])).unwrap();
+        assert!(got.contains("| Başlık | Café |"), "{got}");
+    }
+
+    #[test]
+    fn an_ableton_set_says_its_tracks_tempo_and_plugins() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Ableton MajorVersion="5" Creator="Ableton Live 12.0.5"><LiveSet><Tracks>
+<MidiTrack Id="8"><Name><EffectiveName Value="Bass &amp; Sub"/><UserName Value="x"/></Name>
+<TimeSignature><TimeSignatures><RemoteableTimeSignature Id="0"><Numerator Value="7"/><Denominator Value="8"/></RemoteableTimeSignature></TimeSignatures></TimeSignature>
+<Device><Vst3PluginInfo Id="0"><Preset><Vst3Preset Id="1"><Name Value="A preset"/></Vst3Preset></Preset><Name Value="Serum 2"/></Vst3PluginInfo></Device></MidiTrack>
+<AudioTrack Id="9"><Name><EffectiveName Value="Drums"/></Name><VstPluginInfo Id="0"><PlugName Value="OTT"/></VstPluginInfo>
+<SampleRef><FileRef><RelativePath Value="Samples/loop.wav"/><Path Value="/Users/me/Samples/loop.wav"/></FileRef></SampleRef></AudioTrack>
+</Tracks><MainTrack><Mixer><Tempo><LomId Value="0"/><Manual Value="94"/></Tempo><TimeSignature><LomId Value="0"/><Manual Value="201"/></TimeSignature></Mixer></MainTrack>
+<Scenes><Scene Id="0"><Tempo Value="120"/></Scene></Scenes></LiveSet></Ableton>"#;
+        let mut zipped = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        std::io::Write::write_all(&mut zipped, xml.as_bytes()).unwrap();
+        for file in [zipped.finish().unwrap(), xml.as_bytes().to_vec()] {
+            let got = summary("a.als", &file).unwrap();
+            for line in ["| Yapıldığı program | Ableton Live 12.0.5 |", "| Tempo | 94 BPM |", "| Ölçü birimi | 4/4 |", "| 1 | Bass & Sub |", "| 2 | Drums |", "- Serum 2\n- OTT\n", "- loop.wav"] {
+                assert!(got.contains(line), "{line}: {got}");
+            }
+            assert!(!got.contains("A preset") && !got.contains("Users"), "{got}");
+        }
+        // macOS' companion of a set has its extension and none of its content
+        assert_eq!(summary("b.als", b"\0\x05\x16\x07\0\x02\0\0Mac OS X"), None);
+    }
+
+    fn midi_file(division: u16, tracks: &[&[u8]]) -> Vec<u8> {
+        let mut out = [&b"MThd\0\0\0\x06\0\x01"[..], &(tracks.len() as u16).to_be_bytes(), &division.to_be_bytes()].concat();
+        for t in tracks {
+            out.extend([&b"MTrk"[..], &(t.len() as u32).to_be_bytes(), t].concat());
+        }
+        out
+    }
+
+    #[test]
+    fn a_midi_file_says_its_length_and_the_notes_of_each_track() {
+        // 120 BPM for a bar of four quarters, then 60 BPM for another
+        let tempo = b"\0\xff\x58\x04\x04\x02\x18\x08\0\xff\x51\x03\x07\xa1\x20\x83\0\xff\x51\x03\x0f\x42\x40\x83\0\xff\x2f\0";
+        // C4 and, without saying "note on" again, E4; one of them ends as a note without force; some data of a synthesizer between
+        let notes = b"\0\xff\x03\x05Piano\0\x90\x3c\x40\0\x40\x40\x60\x3c\0\0\xf0\x03\x01\x02\xf7\0\x80\x40\0\0\xff\x2f\0";
+        let got = summary("a.mid", &midi_file(96, &[tempo, notes])).unwrap();
+        for line in ["| Tempo | 120 BPM … |", "| Ölçü birimi | 4/4 |", "| Notalar | 2 |", "| Piano | 1 | 2 | C4 – E4 |"] {
+            assert!(got.contains(line), "{line}: {got}");
+        }
+        // 384 ticks are 4 quarters: 2 seconds, then 4 more
+        assert!(got.contains(&format!("| Süre | {} |", rf_core::format::duration(6))), "{got}");
+        let whole = midi_file(96, &[tempo, notes]);
+        for n in 0..whole.len() {
+            let _ = summary("cut.mid", &whole[..n]);
+        }
+    }
+
+    #[test]
+    fn a_soundfont_lists_its_presets_by_bank_and_program() {
+        let chunk = |id: &[u8], v: &[u8]| [id, &(v.len() as u32).to_le_bytes()[..], v, &vec![0; v.len() % 2]].concat();
+        let preset = |name: &str, program: u16, bank: u16| {
+            let mut p = name.as_bytes().to_vec();
+            p.resize(20, 0);
+            p.extend(program.to_le_bytes());
+            p.extend(bank.to_le_bytes());
+            p.resize(38, 0);
+            p
+        };
+        let info = [&b"INFO"[..], &chunk(b"INAM", b"Old Piano\0")].concat();
+        let sounds = [&b"sdta"[..], &chunk(b"smpl", &[1; 500])].concat();
+        let lists = [&b"pdta"[..], &chunk(b"phdr", &[preset("Strings", 48, 0), preset("Piano", 0, 0), preset("EOP", 0, 0)].concat()), &chunk(b"inst", &[0; 22 * 3]), &chunk(b"shdr", &[0; 46 * 5])].concat();
+        let body = [&b"sfbk"[..], &chunk(b"LIST", &info), &chunk(b"LIST", &sounds), &chunk(b"LIST", &lists)].concat();
+        let got = summary("a.sf2", &chunk(b"RIFF", &body)).unwrap();
+        for line in ["| Başlık | Old Piano |", "| Çalgılar | 2 |", "| Ses örnekleri | 4 |", "## Hazır sesler · 2", "| 0 | 0 | Piano |\n| 0 | 48 | Strings |"] {
+            assert!(got.contains(line), "{line}: {got}");
+        }
+    }
+
+    #[test]
+    fn vst_presets_say_their_name_and_plugin() {
+        let mut fxp = vec![0u8; 60];
+        fxp[..4].copy_from_slice(b"CcnK");
+        fxp[8..12].copy_from_slice(b"FPCh");
+        fxp[16..20].copy_from_slice(b"XfsX");
+        fxp[28..37].copy_from_slice(b"Huge Bass");
+        let got = summary("a.fxp", &fxp).unwrap();
+        assert!(got.contains("| Hazır ses | Huge Bass |") && got.contains("| Müzik eklentisi | Serum |"), "{got}");
+        fxp[16..20].copy_from_slice(b"Zz9!");
+        assert!(summary("a.fxp", &fxp).unwrap().contains("| Müzik eklentisi | Zz9! |"));
+
+        let info = br#"<?xml version="1.0" encoding="utf-8"?><MetaInfo><Attribute id="PlugInName" value="Pro-Q" type="string"/><Attribute id="MusicalCategory" value="Bass|Synth"/></MetaInfo>"#;
+        let mut vst3 = [&b"VST3\x01\0\0\0"[..], &[b'A'; 32], &(48 + info.len() as u64).to_le_bytes()].concat();
+        vst3.extend(info);
+        vst3.extend(b"List\x01\0\0\0Info");
+        vst3.extend(48u64.to_le_bytes());
+        vst3.extend((info.len() as u64).to_le_bytes());
+        let got = summary("a.vstpreset", &vst3).unwrap();
+        assert!(got.contains("| Müzik eklentisi | Pro-Q |") && got.contains("| Kategori | Bass · Synth |"), "{got}");
+        for n in 0..vst3.len() {
+            let _ = summary("cut.vstpreset", &vst3[..n]);
+        }
+    }
+
+    #[test]
+    fn presets_that_describe_themselves_are_read_in_each_program_s_words() {
+        let vital = br#"{"author":"Someone","comments":"","preset_name":"Glass","preset_style":"Pad","settings":{"volume":1}}"#;
+        let got = summary("a.vital", vital).unwrap();
+        for line in ["| Hazır ses | Glass |", "| Yazar | Someone |", "| Kategori | Pad |"] {
+            assert!(got.contains(line), "{line}: {got}");
+        }
+        assert!(!got.contains("volume") && !got.contains("Açıklama"), "{got}");
+
+        let doc = br#"{"presetName":"Reese","presetAuthor":"Me","product":"Serum 2","tags":["Bass","Dark"]}"#;
+        let serum = [&b"XferJson\0"[..], &(doc.len() as u64).to_le_bytes(), doc, b"\x01\x02sounds"].concat();
+        let got = summary("a.SerumPreset", &serum).unwrap();
+        assert!(got.contains("| Müzik eklentisi | Serum 2 |") && got.contains("| Etiketler | Bass · Dark |"), "{got}");
+        // a length that is not true
+        assert_eq!(summary("b.SerumPreset", &[&b"XferJson\0"[..], &[0xff; 8], b"{}"].concat()), None);
+
+        let mut nisi = 1u32.to_le_bytes().to_vec();
+        nisi.extend(b"\x84\xa4name\xa6Choirs\xa6vendor\xd9\x03NI!\xa9bankchain\x93\xa7Kontakt\xa0\xc0\xa4junk\xcd\x01\x02");
+        let nks = [&b"RIFF\0\0\0\0NIKSNISI"[..], &(nisi.len() as u32).to_le_bytes(), &nisi].concat();
+        let got = summary("a.nksf", &nks).unwrap();
+        for line in ["| Hazır ses | Choirs |", "| Yayımcı | NI! |", "| Ses bankası | Kontakt |"] {
+            assert!(got.contains(line), "{line}: {got}");
+        }
+    }
+
+    #[test]
+    fn a_list_says_each_name_once_and_ends_at_its_limit() {
+        let got = told(|s| s.list("Desenler", ["a", "", "b", "a"].map(String::from)));
+        assert_eq!(got, "\n## Desenler · 2\n\n- a\n- b\n");
+        let got = told(|s| s.list("Desenler", (0..LIST_MAX + 5).map(|i| i.to_string())));
+        assert!(got.contains("· 305") && got.ends_with("- 299\n- …\n"), "{got}");
+    }
+}
