@@ -19,7 +19,12 @@ impl Mesh {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn read(path: &Path, ext: &str, bytes: &[u8]) -> Result<Self> {
+        Self::read_with(path, ext, bytes, |_| true)
+    }
+
+    pub fn read_with(path: &Path, ext: &str, bytes: &[u8], may_open: fn(&Path) -> bool) -> Result<Self> {
         let mut mesh = Self::default();
         match ext {
             "abc" => super::ogawa::read(bytes,&mut mesh)?,
@@ -30,7 +35,7 @@ impl Mesh {
                 // The format does not say which way is up; for the printers and CAD programs that write it, it is z.
                 for p in mesh.0.iter_mut().flatten() { *p = [p[0], p[2], -p[1]]; }
             }
-            "gltf" | "glb" => gltf::read(path, bytes, &mut mesh)?,
+            "gltf" | "glb" => gltf::read(path, bytes, &mut mesh, may_open)?,
             "fbx" => fbx::read(bytes, &mut mesh)?,
             "usd" | "usda" => mesh.usda(std::str::from_utf8(bytes)?)?,
             _ => bail!("format"),

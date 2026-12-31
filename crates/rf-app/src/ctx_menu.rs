@@ -1099,7 +1099,7 @@ impl FolderView {
         } else if mp.compress
             && !in_archive
             // (told by the rows: asking the disk here holds the window while a share wakes up)
-            && !folders
+            && !self.selected.iter().any(|&i| self.entries.get(i as usize).is_none_or(|e| e.is_dir()))
             && !items.is_empty()
             && items.iter().all(|p| rf_win::unzip::only_elsewhere(p))
             && let Some(row) = extract_elsewhere_item(items)
@@ -3662,7 +3662,7 @@ fn each_once(own: &[OwnProgram], apps: &mut Vec<rf_win::openwith::App>, more: &m
 }
 
 #[cfg(test)]
-mod open_with_tests {
+mod open_with_list_tests {
     use super::each_once;
     use rf_win::openwith::App;
     use rf_win::suggest::{Program, Suggestions};

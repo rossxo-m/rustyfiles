@@ -61,7 +61,8 @@ fn accessor<'a>(doc: &Value, data: &'a [u8], id: &Value, pos: bool) -> Result<(u
     Ok((size, b.chunks(stride).take(count)))
 }
 
-pub fn read(path: &Path, data: &[u8], mesh: &mut Mesh) -> Result<()> {
+/// `may_open` is asked before a second file is opened, the one beside a .gltf with its points.
+pub fn read(path: &Path, data: &[u8], mesh: &mut Mesh, may_open: fn(&Path) -> bool) -> Result<()> {
     let (json, bin) = if data.starts_with(b"glTF") {
         ensure!(u32_at(data,4)? == 2 && u32_at(data,16)? == 0x4e4f534a);
         let end = 20+u32_at(data,12)? as usize;
@@ -80,9 +81,7 @@ pub fn read(path: &Path, data: &[u8], mesh: &mut Mesh) -> Result<()> {
             let name = plain(uri);
             ensure!(!name.contains(['/', '\\', ':', '\0']) && name.to_ascii_lowercase().ends_with(".bin"));
             let side = path.with_file_name(name);
-            // (a thumbnail must not make OneDrive download a file nobody opened)
-            #[cfg(windows)]
-            ensure!(!rf_win::thumbs::is_online_only_path(&side), "only online");
+            ensure!(may_open(&side), "a file beside it is not here");
             let meta = side.symlink_metadata()?;
             ensure!(meta.is_file() && meta.len() <= 128 << 20);
             use std::io::Read;

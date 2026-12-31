@@ -145,7 +145,7 @@ fn model_usd_says_which_axis_is_up() {
 fn model_tile_is_the_model_without_its_empty_border() {
     let path = std::env::temp_dir().join(format!("rf-model-tile-{}.STL",std::process::id()));
     std::fs::write(&path,"solid a\nvertex 0 0 0\nvertex 1 0 0\nvertex 0 0 2\nendsolid").unwrap();
-    let tile = tile(&path,64).unwrap();
+    let tile = super::tile(&path,64).unwrap();
     assert_eq!(tile.width.max(tile.height),64);
     assert_eq!(tile.data.len(),(tile.width*tile.height*4) as usize);
     // something of it reaches each of the four sides

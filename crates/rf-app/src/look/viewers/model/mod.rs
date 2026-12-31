@@ -44,7 +44,7 @@ pub const WITH_THUMBNAIL: [&str; 7] = ["obj", "stl", "ply", "glb", "gltf", "fbx"
 
 enum Asset { Geometry(Mesh), Picture(Bgra) }
 
-fn read(path: &Path, ext: &str) -> anyhow::Result<Asset> {
+fn read(path: &Path, ext: &str, may_open: fn(&Path) -> bool) -> anyhow::Result<Asset> {
     use std::io::{BufRead, BufReader};
     let mut input = BufReader::new(std::fs::File::open(path)?);
     let mut bytes = Vec::new();
@@ -62,7 +62,7 @@ fn read(path: &Path, ext: &str) -> anyhow::Result<Asset> {
     }
     input.take((128<<20)+1).read_to_end(&mut bytes)?;
     anyhow::ensure!(bytes.len() <= 128<<20);
-    Ok(Asset::Geometry(Mesh::read(path,ext,&bytes)?))
+    Ok(Asset::Geometry(Mesh::read_with(path,ext,&bytes,may_open)?))
 }
 
 /// The model as a thumbnail, its longer side at most `size`: the view it opens with, without the empty border. Called in the thumbnail
@@ -72,7 +72,8 @@ pub fn tile(path: &Path, size: u32) -> Option<Bgra> {
     const READ_MAX: u64 = 48 << 20;
     if std::fs::metadata(path).ok()?.len() > READ_MAX { return None; }
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
-    let picture = match read(path, &ext).ok()? {
+    // (nor may it make OneDrive download a file nobody opened)
+    let picture = match read(path, &ext, |side| !rf_win::thumbs::is_online_only_path(side)).ok()? {
         Asset::Geometry(mesh) => raster::draw(&mesh, Camera::default()),
         Asset::Picture(p) => p,
     };
@@ -95,7 +96,7 @@ impl Viewer for ModelViewer {
     fn prepare(&mut self, f: &Probe, cx: &mut App) -> Prepared {
         let (path, ext) = (f.path.clone(), f.ext.clone());
         self.0 = Some(cx.new(|cx| {
-            let work = cx.background_spawn(async move { read(&path,&ext) });
+            let work = cx.background_spawn(async move { read(&path,&ext,|_| true) });
             cx.spawn(async move |this: WeakEntity<Model>, cx| {
                 let result = work.await;
                 let _ = this.update(cx, |v, cx| {
