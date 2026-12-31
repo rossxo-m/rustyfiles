@@ -1,24 +1,28 @@
 //! The preview of a run: every step as a row (file, arrow, destination, the rule), each with a
-//! checkbox. Nothing moves before "Uygula".
+//! checkbox. Nothing moves before "Uygula". The list is there at once; copies and unpacked archives join it as they are found.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use rf_ui::{Icon, IconName as L, tokens::icon};
+use futures::StreamExt;
+use futures::channel::mpsc;
 use gpui::*;
 use rf_core::organize::summary::show_path;
 use rf_core::organize::{Dest, Plan, Rule, Step};
 use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 
-use super::{RunSpec, Source};
+use super::{Progress, RunSpec, Source};
 use crate::t;
 use crate::theme::{self, Palette};
 
 enum State {
     Scanning,
     /// `folder_problem`: the folder could not be opened (gone, unplugged, no access).
-    Ready { plan: Plan, checked: Vec<bool>, folder_problem: Option<String> },
+    /// `opening`: how many of the files that have to be opened are looked at; `None` once the plan is whole.
+    Ready { plan: Plan, checked: Vec<bool>, folder_problem: Option<String>, opening: Option<(usize, usize)> },
 }
 
 pub struct PreviewView {
@@ -28,9 +32,11 @@ pub struct PreviewView {
     /// The row the keyboard is on.
     cursor: usize,
     scroll: UniformListScrollHandle,
+    /// The user has ticked or unticked something: what joins the list later is not ticked by itself any more.
+    touched: bool,
     /// Set when the dialog goes away: a scan still running stops.
     cancel: Arc<AtomicBool>,
-    _task: Option<Task<()>>,
+    _tasks: [Task<()>; 2],
 }
 
 impl Drop for PreviewView {
@@ -45,25 +51,69 @@ impl PreviewView {
         let flag = cancel.clone();
         // the folder is read and the plan made off the UI thread
         let protected = super::protected();
-        let plan = cx.background_spawn(async move {
+        let (tx, mut rx) = mpsc::unbounded::<Result<Progress, String>>();
+        // (not among the app's other background work: thumbnails and the index of a new install kept it waiting)
+        let work = cx.background_executor().spawn_blocking(move || {
             // (a folder that cannot be opened must not pass for "nothing matches")
-            let folder_problem = match &source {
-                Source::Scan { root, .. } => rf_win::organize::folder_problem(root),
-                Source::Paths(_) => None,
-            };
-            (super::make_plan(&rules, &source, &HashSet::new(), &protected, &|| flag.load(Ordering::Relaxed)), folder_problem)
-        });
-        let task = cx.spawn(async move |this, cx| {
-            let (plan, folder_problem) = plan.await;
-            let _ = this.update(cx, |v, cx| {
-                let n = plan.steps.len();
-                v.state = State::Ready { plan, checked: vec![true; n], folder_problem };
-                cx.notify();
+            if let Source::Scan { root, .. } = &source
+                && let Some(why) = rf_win::organize::folder_problem(root)
+            {
+                let _ = tx.unbounded_send(Err(why));
+                return;
+            }
+            super::show_plan(&rules, &source, &protected, &|| flag.load(Ordering::Relaxed), &|p| {
+                let _ = tx.unbounded_send(Ok(p));
             });
+        });
+        let show = cx.spawn(async move |this, cx| {
+            while let Some(first) = rx.next().await {
+                let mut news = vec![first];
+                while let Ok(p) = rx.try_recv() {
+                    news.push(p);
+                }
+                let shown = this.update(cx, |v, cx| {
+                    news.into_iter().for_each(|p| v.show(p));
+                    cx.notify();
+                });
+                if shown.is_err() {
+                    return;
+                }
+            }
         });
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
-        Self { title, state: State::Scanning, focus, cursor: 0, scroll: UniformListScrollHandle::new(), cancel, _task: Some(task) }
+        Self { title, state: State::Scanning, focus, cursor: 0, scroll: UniformListScrollHandle::new(), touched: false, cancel, _tasks: [work, show] }
+    }
+
+    fn show(&mut self, news: Result<Progress, String>) {
+        let (plan, opening) = match news {
+            Ok(Progress::Opened(n)) => {
+                if let State::Ready { opening: Some((done, _)), .. } = &mut self.state {
+                    *done = n.max(*done);
+                }
+                return;
+            }
+            Ok(Progress::First(plan, n)) => (plan, Some((0, n))),
+            Ok(Progress::Whole(plan)) => (plan, None),
+            Err(why) => {
+                self.state = State::Ready { plan: Plan::default(), checked: Vec::new(), folder_problem: Some(why), opening: None };
+                return;
+            }
+        };
+        let (mut checked, mut cursor) = (vec![true; plan.steps.len()], 0);
+        if let State::Ready { plan: old, checked: ticks, .. } = &self.state {
+            checked = keep_ticks(&old.steps, ticks, &plan.steps, self.touched);
+            cursor = old.steps.get(self.cursor).and_then(|was| plan.steps.iter().position(|s| s.source == was.source)).unwrap_or(0);
+        }
+        self.cursor = cursor;
+        self.state = State::Ready { plan, checked, folder_problem: None, opening };
+    }
+
+    /// "Looking for copies and unpacked archives: 12/51", while that goes on, and how much of it is done.
+    fn looking(&self) -> Option<(String, f32)> {
+        let State::Ready { opening: Some((done, n)), .. } = &self.state else { return None };
+        let text = t!("Kopyalar ve çıkarılmış arşivler aranıyor: {done}/{n}").replace("{done}", &done.to_string()).replace("{n}", &n.to_string());
+        Some((text, *done as f32 / (*n).max(1) as f32))
     }
 
     fn selected(&self) -> usize {
@@ -78,6 +128,7 @@ impl PreviewView {
             && let Some(c) = checked.get_mut(i)
         {
             *c = !*c;
+            self.touched = true;
             cx.notify();
         }
     }
@@ -85,6 +136,7 @@ impl PreviewView {
     fn set_all(&mut self, on: bool, cx: &mut Context<Self>) {
         if let State::Ready { checked, .. } = &mut self.state {
             checked.iter_mut().for_each(|c| *c = on);
+            self.touched = true;
             cx.notify();
         }
     }
@@ -93,6 +145,7 @@ impl PreviewView {
     fn set_rule(&mut self, rule: &str, on: bool, cx: &mut Context<Self>) {
         if let State::Ready { plan, checked, .. } = &mut self.state {
             plan.steps.iter().zip(checked).filter(|(s, _)| s.rule_name == rule).for_each(|(_, c)| *c = on);
+            self.touched = true;
             cx.notify();
         }
     }
@@ -168,6 +221,13 @@ fn button(id: &'static str, label: &'static str, primary: bool, enabled: bool, p
         .child(label)
 }
 
+/// The ticks for the steps of `new`, which take the place of the `old` ones while the user looks at them. A file that was in the list keeps
+/// its tick. One that joins it is ticked like all others, but not once the user has chosen: it would go without having been seen.
+fn keep_ticks(old: &[Step], ticks: &[bool], new: &[Step], touched: bool) -> Vec<bool> {
+    let was: HashMap<&Path, bool> = old.iter().map(|s| s.source.as_path()).zip(ticks.iter().copied()).collect();
+    new.iter().map(|s| was.get(s.source.as_path()).copied().unwrap_or(!touched)).collect()
+}
+
 /// The rules that have files in the plan, in the order of their first file: name, files, how many of them are ticked.
 fn by_rule(steps: &[Step], checked: &[bool]) -> Vec<(String, usize, usize)> {
     let mut out: Vec<(String, usize, usize)> = Vec::new();
@@ -223,10 +283,13 @@ impl Render for PreviewView {
             State::Ready { plan, .. } => (plan.steps.len(), self.selected()),
             State::Scanning => (0, 0),
         };
-        let subtitle: String = match &self.state {
-            State::Scanning => t!("Dosyalar taranıyor…").to_string(),
-            State::Ready { plan, .. } if plan.steps.is_empty() => t!("Düzenlenecek dosya yok").to_string(),
-            State::Ready { .. } => crate::i18n::items(total),
+        let looking = self.looking();
+        let subtitle: String = match (&self.state, &looking) {
+            (State::Ready { .. }, Some((text, _))) if total == 0 => text.clone(),
+            (State::Ready { .. }, Some((text, _))) => format!("{} · {text}", crate::i18n::items(total)),
+            (State::Scanning, _) => t!("Dosyalar taranıyor…").to_string(),
+            (State::Ready { .. }, None) if total == 0 => t!("Düzenlenecek dosya yok").to_string(),
+            (State::Ready { .. }, None) => crate::i18n::items(total),
         };
 
         let header = h_flex()
@@ -272,6 +335,7 @@ impl Render for PreviewView {
                 .child(div().child(t!("Klasör bulunamadı ya da açılamadı.")))
                 .child(div().text_xs().child(why.clone()))
                 .into_any_element(),
+            State::Ready { plan, opening: Some(_), .. } if plan.steps.is_empty() => div().flex_1().flex().items_center().justify_center().text_sm().text_color(p.text_secondary).children(looking.as_ref().map(|(text, _)| text.clone())).into_any_element(),
             State::Ready { plan, .. } if plan.steps.is_empty() => {
                 let mut lines = vec![t!("Kurallara uyan, yerinden oynatılacak bir dosya yok.").to_string()];
                 if plan.in_place > 0 {
@@ -420,7 +484,7 @@ impl Render for PreviewView {
 
         let ready = matches!(self.state, State::Ready { .. });
         // with nothing to do the dialog only closes
-        let nothing_to_do = ready && total == 0;
+        let nothing_to_do = ready && total == 0 && looking.is_none();
         let status = if ready { format!("{selected} / {total} {}", t!("seçili")) } else { String::new() };
         let all_on = total > 0 && selected == total;
         let footer = h_flex()
@@ -477,6 +541,7 @@ impl Render for PreviewView {
                     .overflow_hidden()
                     .text_color(p.text)
                     .child(header)
+                    .children(looking.map(|(_, part)| div().h(px(2.)).w(relative(part)).flex_shrink_0().bg(p.accent)))
                     .child(body)
                     .children(notes_box)
                     .child(footer)
@@ -487,7 +552,7 @@ impl Render for PreviewView {
 
 #[cfg(test)]
 mod tests {
-    use super::{Dest, Step, by_rule};
+    use super::{Dest, Step, by_rule, keep_ticks};
 
     #[test]
     fn the_buttons_over_the_list_count_the_files_of_each_rule() {
@@ -495,5 +560,14 @@ mod tests {
         let steps = [step("Copies"), step("By kind"), step("Copies")];
         assert_eq!(by_rule(&steps, &[true, false, false]), [("Copies".to_string(), 2, 1), ("By kind".to_string(), 1, 0)]);
         assert!(by_rule(&[], &[]).is_empty());
+    }
+
+    #[test]
+    fn what_joins_the_list_later_is_ticked_only_while_the_user_has_chosen_nothing() {
+        let step = |file: &str| Step { source: file.into(), dest: Dest::Recycle, rule_id: 0, rule_name: String::new(), root: "r".into(), subfolders: false, size: 0, modified_ms: 0, kept: None };
+        let (old, new) = ([step("a.exe"), step("b.exe")], [step("a.zip"), step("a.exe"), step("b.exe")]);
+        assert_eq!(keep_ticks(&old, &[true, true], &new, false), [true, true, true]);
+        assert_eq!(keep_ticks(&old, &[true, false], &new, true), [false, true, false]);
+        assert_eq!(keep_ticks(&[], &[], &new, false), [true, true, true]);
     }
 }

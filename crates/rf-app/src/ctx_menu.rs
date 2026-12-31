@@ -1617,6 +1617,8 @@ pub enum BarMenu {
     Compress,
     /// The optional Extract button: the "Çıkar" submenu for the selected archives (discussion 677).
     Extract,
+    /// "Clean up", in the Downloads folder: all of it, or one thing at a time.
+    CleanUp,
     /// The optional Ferry button: the "Ferry ile gönder" submenu for the selection, the devices nearby in one click.
     Ferry,
 }
@@ -1678,6 +1680,7 @@ impl FolderView {
                     extract_menu(&sel)
                 }
             }
+            BarMenu::CleanUp => crate::organizer::clean_up_menu(),
             BarMenu::Ferry => {
                 let sel = self.selection_paths();
                 // (members of an archive have no file of their own to send, as in the right-click menu)

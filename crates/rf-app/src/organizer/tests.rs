@@ -1,5 +1,5 @@
 // (not `use super::*`: gpui's own `test` attribute would come with it)
-use super::{Problem, Rule, Source, blank_rule, classify, clean_up_rules, editor, from_outcome, kind_labels, make_plan, mark_undone, plural, refusal, result_title, rules_of_folder, starter_rule, was_undone};
+use super::{Problem, Progress, Rule, Source, blank_rule, classify, clean_up_rules, editor, from_outcome, kind_labels, make_plan, mark_undone, plural, refusal, result_title, rules_of_folder, show_plan, starter_rule, was_undone};
 use rf_core::organize::store::RulesFile;
 use rf_core::organize::{Action, Condition, FileKind, ProtectedPaths};
 use std::path::{Path, PathBuf};
@@ -162,6 +162,58 @@ fn the_plan_of_a_real_folder_uses_the_apps_kinds_and_labels() {
     let plan = make_plan(&[], &Source::Paths(vec![dir.join("a.jpg"), dir.join("yok.jpg")]), &Default::default(), &ProtectedPaths::default(), &|| false);
     assert!(plan.steps.is_empty());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An archive that has to be opened does not hold up the files that need no opening.
+#[test]
+fn a_list_somebody_waits_for_starts_with_what_needs_no_opening() {
+    let dir = std::env::temp_dir().join(format!("rf-organizer-parts-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("pack")).unwrap();
+    std::fs::write(dir.join("setup.exe"), "1").unwrap();
+    std::fs::write(dir.join("setup (1).exe"), "1").unwrap();
+    std::fs::write(dir.join("pack").join("a.txt"), "first").unwrap();
+    rf_archive::compress(&[dir.join("pack").join("a.txt")], &dir.join("pack.zip"), rf_archive::Format::Zip, 1, &mut |_| {}, &|| false).unwrap();
+    let rule = |name: &str, conditions, action| Rule { name: name.into(), conditions, action, ..blank_rule(dir.clone()) };
+    let rules = [
+        rule("copies", vec![Condition::Copy], Action::Recycle),
+        rule("unpacked", vec![Condition::Unpacked], Action::Recycle),
+        rule("rest", vec![Condition::Extension { list: vec!["exe".into(), "zip".into()] }], Action::MoveTo { folder: "Put away".into() }),
+    ];
+    let source = Source::Scan { root: dir.clone(), subfolders: false };
+    let told = std::sync::Mutex::new(Vec::new());
+    let of = |plan: &rf_core::organize::Plan| {
+        let mut v: Vec<_> = plan.steps.iter().map(|s| (s.source.file_name().unwrap().to_string_lossy().into_owned(), s.rule_name.clone())).collect();
+        v.sort();
+        v
+    };
+    show_plan(&rules, &source, &ProtectedPaths::default(), &|| false, &|p| {
+        told.lock().unwrap().push(match &p {
+            Progress::First(plan, n) => format!("first {n} {:?}", of(plan)),
+            Progress::Opened(n) => format!("opened {n}"),
+            Progress::Whole(plan) => format!("whole {:?}", of(plan)),
+        })
+    });
+    let mut told = told.into_inner().unwrap();
+    // (two are looked at side by side: either is told of first)
+    told[1..3].sort();
+    let whole = r#"whole [("pack.zip", "unpacked"), ("setup (1).exe", "copies"), ("setup.exe", "rest")]"#;
+    assert_eq!(told, [r#"first 2 [("setup.exe", "rest")]"#, "opened 1", "opened 2", whole]);
+    // whoever does not wait gets the same plan in one piece
+    let plan = make_plan(&rules, &source, &Default::default(), &ProtectedPaths::default(), &|| false);
+    assert_eq!(format!("whole {:?}", of(&plan)), whole);
+    // a list nobody waits for any more is not finished
+    let any = std::sync::atomic::AtomicBool::new(false);
+    show_plan(&rules, &source, &ProtectedPaths::default(), &|| true, &|p| any.store(matches!(p, Progress::Whole(_)), std::sync::atomic::Ordering::Relaxed));
+    assert!(!any.into_inner());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The menu has all of the clean-up in one row and each part in its own.
+#[test]
+fn the_clean_up_menu_has_a_row_for_each_part() {
+    let rows = super::clean_up_menu().into_iter().filter(|i| matches!(i, crate::fluent_menu::Item::Action { .. })).count();
+    assert_eq!(rows, super::downloads_rules().len() + 2);
 }
 
 #[test]

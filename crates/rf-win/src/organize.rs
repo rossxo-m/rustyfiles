@@ -58,7 +58,7 @@ pub enum Why {
     BinRefuses,
     /// Not the file that was planned any more (a different size or time since the plan).
     Changed,
-    /// It was there twice when it was planned, and what was to stay is gone ([`Step::kept`]).
+    /// It was there twice when it was planned, and what was to stay is gone or not the same ([`Step::kept`]).
     OnlyOne,
 }
 
@@ -76,7 +76,7 @@ impl Why {
             Why::NoRecycleBin => tx("Bu sürücüde Geri Dönüşüm Kutusu yok"),
             Why::BinRefuses => tx("Geri Dönüşüm Kutusu kapalı ya da bu dosya için fazla büyük"),
             Why::Changed => tx("Planlandıktan sonra değişti"),
-            Why::OnlyOne => tx("Öteki kopyası artık yok"),
+            Why::OnlyOne => tx("Öteki kopyası artık yok ya da farklı"),
         }
     }
 

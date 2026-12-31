@@ -13,7 +13,8 @@
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use gpui::*;
 use rf_core::organize::safety::norm;
@@ -296,17 +297,113 @@ pub enum Source {
     Paths(Vec<PathBuf>),
 }
 
+/// How far a plan is that somebody waits for ([`show_plan`]).
+#[derive(Debug)]
+pub enum Progress {
+    /// What happens to the files that need not be opened, and how many need to be.
+    First(Plan, usize),
+    /// So many of those are looked at.
+    Opened(usize),
+    /// What happens to all of them.
+    Whole(Plan),
+}
+
+/// What of a file can only be told by opening it, as far as the rules ask for it: is it a copy, is the archive unpacked already?
+#[derive(Clone, Copy)]
+struct Asks {
+    copies: bool,
+    unpacked: bool,
+}
+
+impl Asks {
+    fn of(rules: &[Rule]) -> Self {
+        Self { copies: Rule::any_asks(rules, &Condition::Copy), unpacked: Rule::any_asks(rules, &Condition::Unpacked) }
+    }
+
+    fn may_be_copy(self, f: &FileFact) -> bool {
+        self.copies && !f.hidden && !f.online_only && f.size > 0 && !rf_core::organize::copies::copy_sources(&f.name).is_empty()
+    }
+
+    fn opens(self, f: &FileFact) -> bool {
+        self.may_be_copy(f) || self.unpacked && unpacked::worth_a_look(f)
+    }
+
+    /// Opens the files. A list somebody waits for does without the `contents` of unpacked archives, which can be gigabytes: they are
+    /// compared right before an archive goes. Several files at a time then, since a virus scanner holds up each one it has not seen.
+    fn answer(self, facts: &mut [FileFact], contents: bool, cancelled: &(dyn Fn() -> bool + Sync), opened: &(dyn Fn(usize) + Sync)) {
+        let todo: Vec<Mutex<&mut FileFact>> = facts.iter_mut().filter(|f| self.opens(f)).map(Mutex::new).collect();
+        let (next, done) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let work = || {
+            while !cancelled() {
+                let Some(f) = todo.get(next.fetch_add(1, Ordering::Relaxed)) else { return };
+                let f: &mut FileFact = &mut f.lock().unwrap();
+                if self.may_be_copy(f) {
+                    rf_win::organize::find_copies(std::slice::from_mut(f), &|| cancelled());
+                }
+                if self.unpacked {
+                    unpacked::find(f, contents, &|| cancelled());
+                }
+                opened(done.fetch_add(1, Ordering::Relaxed) + 1);
+            }
+        };
+        let at_once = if contents { 1 } else { todo.len().min(4) };
+        std::thread::scope(|s| {
+            for _ in 1..at_once {
+                s.spawn(work);
+            }
+            work();
+        });
+    }
+}
+
+/// The files as the folder's list tells of them, the rules that can run, and those that cannot.
+struct Collected {
+    rules: Vec<Rule>,
+    unusable: Vec<(u32, String, rf_core::organize::Unusable)>,
+    facts: Vec<FileFact>,
+}
+
+impl Collected {
+    fn plan(&self, facts: &[FileFact], protected: &ProtectedPaths) -> Plan {
+        let mut plan = plan_facts(&self.rules, facts, protected);
+        plan.unusable.extend(self.unusable.iter().cloned());
+        plan
+    }
+}
+
 /// Collects the facts and makes the plan. Blocking: run it off the UI thread.
-pub fn make_plan(rules: &[Rule], source: &Source, skip: &std::collections::HashSet<String>, protected: &ProtectedPaths, cancelled: &dyn Fn() -> bool) -> Plan {
+pub fn make_plan(rules: &[Rule], source: &Source, skip: &std::collections::HashSet<String>, protected: &ProtectedPaths, cancelled: &(dyn Fn() -> bool + Sync)) -> Plan {
+    let mut c = collect(rules, source, skip, protected, cancelled);
+    Asks::of(&c.rules).answer(&mut c.facts, true, cancelled, &|_| {});
+    c.plan(&c.facts, protected)
+}
+
+/// As [`make_plan`], for a list somebody waits for: most files need no more than the folder's list, so what happens to them is told at
+/// once, and the copies and unpacked archives come when they are looked at. A file still to be opened is left out until then, or it would
+/// be put away by a later rule first. Blocking: run it where that is no harm.
+pub fn show_plan(rules: &[Rule], source: &Source, protected: &ProtectedPaths, cancelled: &(dyn Fn() -> bool + Sync), tell: &(dyn Fn(Progress) + Sync)) {
+    let mut c = collect(rules, source, &Default::default(), protected, cancelled);
+    let asks = Asks::of(&c.rules);
+    let (to_open, known): (Vec<FileFact>, Vec<FileFact>) = c.facts.iter().cloned().partition(|f| asks.opens(f));
+    if !to_open.is_empty() {
+        tell(Progress::First(c.plan(&known, protected), to_open.len()));
+        asks.answer(&mut c.facts, false, cancelled, &|n| tell(Progress::Opened(n)));
+    }
+    if !cancelled() {
+        tell(Progress::Whole(c.plan(&c.facts, protected)));
+    }
+}
+
+fn collect(rules: &[Rule], source: &Source, skip: &std::collections::HashSet<String>, protected: &ProtectedPaths, cancelled: &dyn Fn() -> bool) -> Collected {
     // A rule whose folder is protected only once the path is resolved is left out here and reported
     // like the others the engine refuses.
     let mut rules: Vec<Rule> = rules.to_vec();
-    let mut resolved: Vec<(u32, String, rf_core::organize::Unusable)> = Vec::new();
+    let mut unusable: Vec<(u32, String, rf_core::organize::Unusable)> = Vec::new();
     for r in rules.iter_mut().filter(|r| r.enabled) {
         if protected.refuse(&r.folder, r.subfolders).is_none()
             && let Some(why) = refusal(protected, &r.folder, r.subfolders)
         {
-            resolved.push((r.id, r.name.clone(), rf_core::organize::Unusable::Refused(why)));
+            unusable.push((r.id, r.name.clone(), rf_core::organize::Unusable::Refused(why)));
             r.enabled = false;
         }
     }
@@ -318,15 +415,7 @@ pub fn make_plan(rules: &[Rule], source: &Source, skip: &std::collections::HashS
     if !skip.is_empty() {
         facts.retain(|f| !skip.contains(&norm(&f.path)));
     }
-    if Rule::any_asks(&rules, &Condition::Copy) {
-        rf_win::organize::find_copies(&mut facts, cancelled);
-    }
-    if Rule::any_asks(&rules, &Condition::Unpacked) {
-        unpacked::find(&mut facts, cancelled);
-    }
-    let mut plan = plan_facts(&rules, &facts, protected);
-    plan.unusable.extend(resolved);
-    plan
+    Collected { rules, unusable, facts }
 }
 
 pub fn plan_facts(rules: &[Rule], facts: &[FileFact], protected: &ProtectedPaths) -> Plan {
@@ -343,6 +432,12 @@ pub fn blank_rule(folder: PathBuf) -> Rule {
 
 pub fn downloads_dir() -> Option<PathBuf> {
     dirs::download_dir().or_else(|| home().map(|h| h.join("Downloads")))
+}
+
+/// Is this the Downloads folder? (The toolbar asks on every frame: where the folder is, is looked up once.)
+pub fn is_downloads(dir: &Path) -> bool {
+    static KEY: OnceLock<Option<String>> = OnceLock::new();
+    KEY.get_or_init(|| downloads_dir().map(|d| norm(&d))).as_ref().is_some_and(|d| *d == norm(dir))
 }
 
 /// The ready-made clean-up of the Downloads folder as rules (not in the list until the user adds them).
@@ -471,6 +566,35 @@ pub fn clean_up_downloads(window: &mut Window, cx: &mut App) {
     let rules = clean_up_rules(&cx.global::<Organizer>().file, &dir, downloads_rules());
     let subfolders = rules.iter().any(|r| r.subfolders);
     open_preview(rf_core::history::display_name(&dir), rules, Source::Scan { root: dir, subfolders }, window, cx);
+}
+
+/// The menu of the toolbar's "Clean up" in the Downloads folder: all of it, or one thing at a time. Each opens the preview.
+pub fn clean_up_menu() -> Vec<crate::fluent_menu::Item> {
+    use crate::fluent_menu::{Item, MenuIcon};
+    use rf_ui::IconName as L;
+    let mut v = vec![Item::action(t!("Her şeyi temizle"), MenuIcon::Lucide(L::Eraser), clean_up_downloads), Item::Separator];
+    for rule in downloads_rules() {
+        let icon = match &rule.conditions[..] {
+            [Condition::Copy, ..] => L::Copy,
+            [Condition::Unpacked, ..] => L::Archive,
+            [Condition::Kind { .. }, ..] => L::FolderTree,
+            [Condition::Extension { list }, ..] if list.iter().any(|e| e == "exe") => L::Package,
+            _ => L::Music,
+        };
+        // (or a file that came yesterday would be missed in the list)
+        let age = rule.conditions.iter().find_map(|c| if let Condition::Age { days, .. } = c { Some(*days) } else { None });
+        let run = rule.clone();
+        let item = Item::action(rule.name.clone(), MenuIcon::Lucide(icon), move |window, cx| {
+            open_preview(run.name.clone(), vec![run.clone()], Source::Scan { root: run.folder.clone(), subfolders: false }, window, cx);
+        });
+        v.push(match age {
+            Some(days) => item.hint(t!("{n} günden eski").replace("{n}", &days.to_string())),
+            None => item,
+        });
+    }
+    v.push(Item::Separator);
+    v.push(Item::action(t!("Düzenleme kuralları"), MenuIcon::Lucide(L::Settings), |_, cx| crate::settings_view::open_page(crate::settings_view::Page::Organizer, cx)));
+    v
 }
 
 /// The user's own rules of `dir`, then those of the `ready`-made ones that are not among them. One the user has added and switched off

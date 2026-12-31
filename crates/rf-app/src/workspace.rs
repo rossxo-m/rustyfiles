@@ -10428,6 +10428,7 @@ impl Workspace {
         let in_shell = matches!(tab.location(), Location::Shell { .. });
         let can_organize = can_sort_or_filter(tab.location());
         let rules_can_run = organizer_can_run(tab.location());
+        let in_downloads = rules_can_run && tab.location().path().is_some_and(crate::organizer::is_downloads);
         let writable_sel = has_sel;
         // Ferry sends files from the disk: not a phone's items, nor an archive's (by the name alone: nothing is asked of the disk here)
         let ferry_sel = has_sel && in_folder && !in_shell && !tab.location().path().is_some_and(crate::archive_view::is_browsable_path_by_name);
@@ -10757,6 +10758,8 @@ impl Workspace {
                 // (off unless asked for: discussion 677) the archive submenus of the right-click menu, for the selection
                 "compress" => extra("compress").then(|| drop("cb-compress", L::Archive, None, "Sıkıştır", has_sel && in_folder, look("compress"), cx, |_, _| crate::ctx_menu::BarMenu::Compress).into_any_element()),
                 "extract" => (extra("extract") || in_archive).then(|| drop("cb-extract", L::FolderOutput, None, "Çıkar", archives_sel, look("extract"), cx, |_, _| crate::ctx_menu::BarMenu::Extract).into_any_element()),
+                // in the Downloads folder the clean-up stands here, turned on or not: in the right-click menu alone nobody found it
+                "organize" if in_downloads => Some(drop("cb-cleanup", L::Eraser, Some(t!("Temizlik")), "İndirilenler'i temizle", true, look("organize"), cx, |_, _| crate::ctx_menu::BarMenu::CleanUp).into_any_element()),
                 // (off unless asked for: issue 1887) the organizer's rules on the open folder: its preview, or the offer to add a rule
                 "organize" => extra("organize").then(|| {
                     cmd("cb-organize", L::WandSparkles, "Klasörü düzenle", rules_can_run, look("organize"), cx, |_, w, cx| w.dispatch_action(Box::new(OrganizeFolder), cx)).into_any_element()

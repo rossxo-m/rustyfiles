@@ -25,7 +25,7 @@ fn noted_about(path: &str) -> Option<String> {
 
 /// The archives worth opening for this: one file each (a part of a split set says nothing about the others), and none that is
 /// more a program or a document than a parcel (jar, vsix, epub).
-fn worth_a_look(f: &FileFact) -> bool {
+pub(super) fn worth_a_look(f: &FileFact) -> bool {
     /// Listing a compressed tar means unpacking it from end to end.
     const TAR_MAX: u64 = 256 << 20;
     let name = f.name.to_lowercase();
@@ -57,15 +57,16 @@ fn is_plain(e: &ArchiveEntry) -> bool {
 }
 
 /// The folder all files of the archive are in: the one named after it, or the archive's own folder ("Extract here", or a
-/// folder that was inside it). `size_of` gives a file's size, None when there is no such file, and `sum_of` its checksum.
-fn folder_with_all(archive: &Path, entries: &[(ArchiveEntry, Option<u32>)], size_of: &dyn Fn(&Path) -> Option<u64>, sum_of: &dyn Fn(&Path) -> Option<u32>) -> Option<PathBuf> {
+/// folder that was inside it). `size_of` gives a file's size, None when there is no such file, and `sum_of` its checksum; without a
+/// `sum_of` the names and sizes decide.
+fn folder_with_all(archive: &Path, entries: &[(ArchiveEntry, Option<u32>)], size_of: &dyn Fn(&Path) -> Option<u64>, sum_of: Option<&dyn Fn(&Path) -> Option<u32>>) -> Option<PathBuf> {
     let files = that_count(entries);
     if files.is_empty() || !files.iter().all(|(e, _)| is_plain(e)) {
         return None;
     }
     let here = archive.parent()?;
     // (all the sizes first: they cost nothing, and mostly say no. An empty file has no checksum in a 7z)
-    let same = |dir: &Path, (e, sum): &(ArchiveEntry, Option<u32>)| e.size == 0 || sum.is_some() && *sum == sum_of(&dir.join(&e.path));
+    let same = |dir: &Path, (e, sum): &(ArchiveEntry, Option<u32>)| e.size == 0 || sum.is_some() && sum_of.is_none_or(|of| *sum == of(&dir.join(&e.path)));
     let has_all = |dir: &Path| files.iter().all(|(e, _)| size_of(&dir.join(&e.path)) == Some(e.size)) && files.iter().all(|f| same(dir, f));
     let named = here.join(crate::ops::archive_stem(archive));
     if has_all(&named) {
@@ -81,8 +82,14 @@ fn folder_with_all(archive: &Path, entries: &[(ArchiveEntry, Option<u32>)], size
 }
 
 /// The folder the archive is unpacked in, whole and unchanged; `None` when it is not, and when that cannot be told (it needs a password).
-/// Asked for the preview, and once more right before the archive goes. Blocking: it reads the unpacked files.
+/// Asked right before the archive goes. Blocking: it reads the unpacked files.
 pub fn folder_of(archive: &Path, cancelled: &dyn Fn() -> bool) -> Option<PathBuf> {
+    look(archive, true, cancelled)
+}
+
+/// Without `contents` a file of the same name and size counts as the packed one. That is for a list somebody waits for, never enough to
+/// throw the archive away.
+fn look(archive: &Path, contents: bool, cancelled: &dyn Fn() -> bool) -> Option<PathBuf> {
     let size_of = rf_win::organize::size_here;
     let here = archive.parent()?;
     let named = here.join(crate::ops::archive_stem(archive));
@@ -90,16 +97,14 @@ pub fn folder_of(archive: &Path, cancelled: &dyn Fn() -> bool) -> Option<PathBuf
     let may_be_missing = |e: &ArchiveEntry| e.is_dir || is_litter(&e.path) || noted_about(&e.path).is_some();
     let mut is_somewhere = |e: &ArchiveEntry| may_be_missing(e) || is_plain(e) && [&*named, here].iter().any(|dir| size_of(&dir.join(&e.path)) == Some(e.size));
     let entries = rf_archive::checksums(archive, cancelled, &mut is_somewhere).ok()??;
-    folder_with_all(archive, &entries, &size_of, &|p| rf_archive::checksum_of_file(p, cancelled).ok())
+    let sum_of = |p: &Path| rf_archive::checksum_of_file(p, cancelled).ok();
+    folder_with_all(archive, &entries, &size_of, if contents { Some(&sum_of) } else { None })
 }
 
-/// Fills in [`FileFact::unpacked_to`]. Blocking: it opens every archive among the files.
-pub fn find(facts: &mut [FileFact], cancelled: &dyn Fn() -> bool) {
-    for f in facts.iter_mut().filter(|f| worth_a_look(f)) {
-        if cancelled() {
-            return;
-        }
-        f.unpacked_to = folder_of(&f.path, cancelled);
+/// Fills in [`FileFact::unpacked_to`]. Blocking: it opens the archive, and reads the unpacked files if their `contents` are to be compared.
+pub fn find(f: &mut FileFact, contents: bool, cancelled: &dyn Fn() -> bool) {
+    if worth_a_look(f) {
+        f.unpacked_to = look(&f.path, contents, cancelled);
     }
 }
 
@@ -117,7 +122,7 @@ mod tests {
         let dl = Path::new("dl");
         let entries: Vec<_> = entries.iter().map(|e| (e.clone(), Some(e.size as u32))).collect();
         let size_of = |p: &Path| disk.iter().find(|(n, _)| dl.join(n) == p).map(|(_, s)| *s);
-        folder_with_all(&dl.join("pack.zip"), &entries, &size_of, &|p| size_of(p).map(|s| s as u32))
+        folder_with_all(&dl.join("pack.zip"), &entries, &size_of, Some(&|p| size_of(p).map(|s| s as u32)))
     }
 
     /// A folder with `a.txt` and `b.txt` packed as `pack.zip` beside it and unpacked again, as `pack` and right here.
@@ -143,6 +148,9 @@ mod tests {
         assert_eq!(look(), Some(d.clone()), "the ones right here are still the same");
         std::fs::write(d.join("a.txt"), "\0\0\0\0\0").unwrap();
         assert_eq!(look(), None);
+        // the list of a preview shows it still; it stays all the same, since this is asked again before it goes
+        assert_eq!(super::look(&d.join("pack.zip"), false, &|| false), Some(d.join("pack")));
+        assert!(!rf_win::organize::is_elsewhere(&d.join("pack.zip"), &d.join("pack"), folder_of, &|| false));
         assert_eq!(folder_of(&d.join("no.zip"), &|| false), None);
         std::fs::remove_dir_all(d).unwrap();
     }
@@ -150,7 +158,7 @@ mod tests {
     #[test]
     fn a_member_without_a_checksum_is_not_taken_for_the_file_on_the_disk() {
         let dl = Path::new("dl");
-        let with = |sum| folder_with_all(&dl.join("p.zip"), &[(file("a.txt", 5), sum)], &|_| Some(5), &|_| Some(7));
+        let with = |sum| folder_with_all(&dl.join("p.zip"), &[(file("a.txt", 5), sum)], &|_| Some(5), Some(&|_| Some(7)));
         assert!(with(Some(7)).is_some());
         assert_eq!(with(Some(8)), None);
         assert_eq!(with(None), None);
