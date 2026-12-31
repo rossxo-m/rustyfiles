@@ -2778,6 +2778,46 @@ impl FolderView {
         .detach();
     }
 
+    /// Gives a file the name its content says it should have had (the row of "Open with" for a wrong or missing extension). An undo
+    /// gives the old one back, as after any rename.
+    pub(crate) fn correct_name(&mut self, from: PathBuf, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        let to = from.with_file_name(&name);
+        let (tx, rx) = oneshot::channel::<anyhow::Result<bool>>();
+        let (item, new) = (from.clone(), name.clone());
+        bg("rename", move || {
+            let _ = tx.send(again_without_preview(
+                || fileops::rename(&item, &new),
+                || rf_win::preview_host::release_paths(std::slice::from_ref(&item), std::time::Duration::from_secs(2)),
+            ));
+            Ok(true)
+        });
+        cx.spawn_in(window, async move |this, cx| match rx.await {
+            Ok(Ok(true)) => {
+                crate::undo::push(crate::undo::UndoOp::Renamed { from: from.clone(), to: to.clone() });
+                let _ = cx.update(|_, cx| crate::tags::update(cx, |t| t.moved(&from, &to)));
+                let _ = this.update(cx, |v, cx| {
+                    v.set_reselect_renamed(name);
+                    v.refresh(cx);
+                });
+            }
+            Ok(Err(e)) => {
+                log::warn!("rename {from:?}: {e:#}");
+                let _ = cx.update(|window, cx| {
+                    crate::prompt::show(
+                        t!("Yeniden adlandırılamadı"),
+                        Some(format!("{e:#}")),
+                        None,
+                        vec![crate::prompt::Button::new(t!("Tamam"), crate::prompt::Kind::Primary, |_, _, _| Ok(()))],
+                        window,
+                        cx,
+                    );
+                });
+            }
+            _ => {}
+        })
+        .detach();
+    }
+
     /// Windows' own chooser for the selected file. An item inside an archive is extracted
     /// first so the chooser is given a real file (issue 2995).
     pub fn open_with(&self, cx: &mut App) {

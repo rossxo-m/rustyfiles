@@ -397,10 +397,16 @@ impl FolderView {
         // shell call, and neither may run on the UI executor this coroutine runs on.
         let ow_first = if background { None } else { items.first().cloned() };
         let ow_only = ow_ext.as_deref().is_some_and(|e| rf_core::openrules::only_these(&rf_win::openrules::rules(), e.trim_start_matches('.')));
+        let ow_alone = items.len() == 1;
         let others_ext = ow_ext.clone();
         cx.spawn(async move |_, cx| {
-            let (apps, own, others) = cx
+            let (apps, own, more, others) = cx
                 .background_spawn(async move {
+                    // (before the wait: Windows' list is being read meanwhile)
+                    let mut more = ow_first.as_deref().map(rf_win::suggest::for_file).unwrap_or_default();
+                    if !ow_alone {
+                        more.name = None;
+                    }
                     let mut apps = rx_ow.await.unwrap_or_default();
                     let own: Vec<OwnProgram> = ow_first
                         .map(|f| rf_win::openrules::programs_for(&f))
@@ -414,18 +420,20 @@ impl FolderView {
                     // the user wants their own list alone for this type (issue 2970)
                     if ow_only && !own.is_empty() {
                         apps.clear();
+                        more = rf_win::suggest::Suggestions { name: more.name, ..Default::default() };
                     }
+                    each_once(&own, &mut apps, &mut more);
                     // Linux has no chooser to hand "Choose another app" to: its programs are a submenu, read here too
                     #[cfg(target_os = "linux")]
                     let others = others_ext.as_deref().map(rf_win::openwith::other_apps).unwrap_or_default();
                     #[cfg(not(target_os = "linux"))]
                     let others: Vec<rf_win::openwith::App> = { let _ = others_ext; Vec::new() };
-                    (apps, own, others)
+                    (apps, own, more, others)
                 })
                 .await;
             let _ = cx.update(|cx| {
                 if let Some(m) = ow_weak.upgrade() {
-                    let pending = open_with_pending(&ow_me, own, ow_ext.clone(), apps, others, ow_items.clone(), cx);
+                    let pending = open_with_pending(&ow_me, own, ow_ext.clone(), apps, more, others, ow_items.clone(), cx);
                     m.update(cx, |m, cx| m.set_pending("openwith", pending, cx));
                 }
             });
@@ -3517,8 +3525,22 @@ fn send_to_items(targets: Vec<SendTarget>, drives: Vec<(PathBuf, String, L)>, it
 /// work. The shell's classic "Open with" (the `openas` submenu) is not used any more: it was a
 /// submenu the shell fills when it opens, at the end of that work, which is what left it on
 /// "Loading…" (issue 2115).
+/// `more`: what we add to Windows' list (`rf_win::suggest`). The right name for a file with a wrong one stands first of all, since
+/// that is what gives it its programs, its picture and its preview. The versions of its program come before Windows' programs, which
+/// know one version only, and the programs of the types next to it after them.
+///
 /// `others` (Linux): the programs of "Choose another app", which is then their submenu.
-fn open_with_pending(me: &Me, own: Vec<OwnProgram>, ext: Option<String>, apps: Vec<rf_win::openwith::App>, others: Vec<rf_win::openwith::App>, items: Vec<PathBuf>, cx: &mut App) -> Pending {
+#[allow(clippy::too_many_arguments)]
+fn open_with_pending(
+    me: &Me,
+    own: Vec<OwnProgram>,
+    ext: Option<String>,
+    apps: Vec<rf_win::openwith::App>,
+    more: rf_win::suggest::Suggestions,
+    others: Vec<rf_win::openwith::App>,
+    items: Vec<PathBuf>,
+    cx: &mut App,
+) -> Pending {
     let mut rows: Vec<Item> = own
         .into_iter()
         .map(|(program, picture)| {
@@ -3527,17 +3549,25 @@ fn open_with_pending(me: &Me, own: Vec<OwnProgram>, ext: Option<String>, apps: V
             Item::action(label, picture, act(me, move |v, window, cx| v.open_selection_in(program.clone(), window, cx)))
         })
         .collect();
-    match &ext {
-        Some(ext) => {
-            if !apps.is_empty() && !rows.is_empty() {
-                rows.push(Item::Separator);
-            }
-            for app in &apps {
-                rows.push(open_with_row(app, ext.clone(), items.clone(), cx));
-            }
-        }
-        None => {}
+    if let (Some(name), Some(file)) = (more.name, items.first().cloned()) {
+        let label = t!("Adını düzelt: {name}").replace("{name}", &name);
+        rows.insert(0, Item::action(label, icon(L::PencilLine), act(me, move |v, window, cx| v.correct_name(file.clone(), name.clone(), window, cx))));
     }
+    let mut listed: Vec<Item> = Vec::new();
+    for version in more.versions {
+        let picture = version.icon.as_ref().and_then(crate::image_cache::to_render_image).map(MenuIcon::Image).unwrap_or_else(|| icon(L::AppWindow));
+        let label = if version.made_with { t!("{app} (bununla kaydedildi)").replace("{app}", &version.name) } else { version.name };
+        let exe = version.exe;
+        listed.push(Item::action(label, picture, act(me, move |v, window, cx| v.open_selection_in(exe.clone(), window, cx))));
+    }
+    if let Some(ext) = &ext {
+        listed.extend(apps.iter().map(|app| open_with_row(app, ext.clone(), items.clone(), cx)));
+    }
+    listed.extend(more.near.iter().map(|(app, ext)| open_with_row(app, ext.clone(), items.clone(), cx)));
+    if !rows.is_empty() && !listed.is_empty() {
+        rows.push(Item::Separator);
+    }
+    rows.extend(listed);
     if let (false, Some(ext)) = (others.is_empty(), ext.as_ref()) {
         let rows_of_others: Vec<Item> = others.iter().map(|app| open_with_row(app, ext.clone(), items.clone(), cx)).collect();
         rows.push(Item::sub(t!("Başka bir uygulama seç"), icon(L::LayoutGrid), rows_of_others));
@@ -3545,6 +3575,65 @@ fn open_with_pending(me: &Me, own: Vec<OwnProgram>, ext: Option<String>, apps: V
         rows.push(Item::action(t!("Başka bir uygulama seç"), icon(L::LayoutGrid), act(me, |v, _, cx| v.open_with(cx))));
     }
     Pending::Ready(Rc::new(rows))
+}
+
+/// Leaves each program in one place of "Open with": a version we found is not Windows' row as well, and a program of a type next to the
+/// file's is not offered a second time. Where no program says it opens the type, Windows' list is every program there is: ours, when
+/// there is one, stands in its place.
+fn each_once(own: &[OwnProgram], apps: &mut Vec<rf_win::openwith::App>, more: &mut rf_win::suggest::Suggestions) {
+    if more.unknown && !more.near.is_empty() {
+        apps.clear();
+    }
+    let is_version = |id: &str| more.versions.iter().any(|v| v.exe.eq_ignore_ascii_case(id));
+    apps.retain(|a| !is_version(&a.id));
+    more.near.retain(|(n, _)| {
+        !is_version(&n.id) && !own.iter().any(|(p, _)| p.eq_ignore_ascii_case(&n.id)) && !apps.iter().any(|a| a.id.eq_ignore_ascii_case(&n.id))
+    });
+}
+
+#[cfg(test)]
+mod open_with_tests {
+    use super::each_once;
+    use rf_win::openwith::App;
+    use rf_win::suggest::{Program, Suggestions};
+
+    fn app(id: &str) -> App {
+        App { name: id.into(), id: id.into(), icon_location: String::new(), icon_index: 0, icon: None }
+    }
+
+    fn near(ids: &[&str]) -> Vec<(App, String)> {
+        ids.iter().map(|id| (app(id), ".wav".to_string())).collect()
+    }
+
+    fn ids(apps: &[App]) -> Vec<&str> {
+        apps.iter().map(|a| &*a.id).collect()
+    }
+
+    #[test]
+    fn open_with_lists_each_program_once() {
+        let mut apps = vec![app(r"C:\FL 26\FL64.exe"), app(r"C:\Player.exe")];
+        let version = |exe: &str| Program { name: "FL".into(), exe: exe.into(), made_with: false, icon: None };
+        let mut more = Suggestions {
+            versions: vec![version(r"C:\FL 25\FL64.exe"), version(r"C:\fl 26\fl64.exe")],
+            near: near(&[r"c:\player.exe", r"C:\Mine.exe", r"C:\Editor.exe", r"C:\FL 25\FL64.exe"]),
+            ..Default::default()
+        };
+        each_once(&[(r"C:\mine.exe".to_string(), None)], &mut apps, &mut more);
+        assert_eq!(ids(&apps), [r"C:\Player.exe"]);
+        assert_eq!(more.near.iter().map(|(a, _)| &*a.id).collect::<Vec<_>>(), [r"C:\Editor.exe"]);
+        assert_eq!(more.versions.len(), 2);
+    }
+
+    #[test]
+    fn a_type_no_program_opens_lists_the_programs_of_its_kind_and_not_every_one() {
+        let every = || vec![app(r"C:\a.exe"), app(r"C:\b.exe")];
+        let mut apps = every();
+        each_once(&[], &mut apps, &mut Suggestions { unknown: true, near: near(&[r"C:\b.exe"]), ..Default::default() });
+        assert!(apps.is_empty());
+        let mut apps = every();
+        each_once(&[], &mut apps, &mut Suggestions { unknown: true, ..Default::default() });
+        assert_eq!(apps.len(), 2, "nothing better to offer");
+    }
 }
 
 /// One program's row of "Open with": it opens `items` with that program.

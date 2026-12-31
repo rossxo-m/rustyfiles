@@ -71,6 +71,11 @@ pub fn head(path: &Path) -> Result<Vec<u8>> {
     read_limited(path, rf_core::filetype::HEAD as u64)
 }
 
+/// The version of its program a project was saved with ("25.2.5.5319"), by its [`head`]: FL Studio's and Ableton Live's say it there.
+pub fn saved_with(head: &[u8]) -> Option<String> {
+    studio::saved_with(head)
+}
+
 /// A summary of a file that is of no [`Kind`]: what its first bytes say it is, and the words in it. Empty when there is neither.
 pub fn describe(path: &Path, tr: Tr) -> Result<String> {
     unknown::describe(path, tr)

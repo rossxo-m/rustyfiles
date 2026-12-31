@@ -1472,6 +1472,25 @@ pub mod smart_app_control {
     }
 }
 
+/// What "Open with" offers besides the listed programs is found the way Windows keeps them. On Linux the `.desktop` files are the list.
+pub mod suggest {
+    use crate::openwith::App;
+    #[derive(Default)]
+    pub struct Suggestions {
+        pub name: Option<String>,
+        pub versions: Vec<Program>,
+        pub near: Vec<(App, String)>,
+        pub unknown: bool,
+    }
+    pub struct Program {
+        pub name: String,
+        pub exe: String,
+        pub made_with: bool,
+        pub icon: Option<crate::thumbs::Bgra>,
+    }
+    pub fn for_file(_path: &std::path::Path) -> Suggestions { Suggestions::default() }
+}
+
 pub mod sound {
     pub fn notify() {}
     pub fn error() {}

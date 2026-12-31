@@ -343,6 +343,27 @@ fn ableton_xml(path: &Path) -> Result<String> {
     Ok(String::from_utf8_lossy(&xml).into_owned())
 }
 
+/// See [`super::saved_with`]. The start of the file is enough: both programs write their version before anything else.
+pub(super) fn saved_with(head: &[u8]) -> Option<String> {
+    let number = |s: &str| -> Option<String> {
+        let v: String = s.chars().skip_while(|c| !c.is_ascii_digit()).take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+        (!v.is_empty()).then_some(v)
+    };
+    if head.starts_with(b"FLhd") {
+        let data = 8usize.checked_add(u32le(head, 4)? as usize)?;
+        return fl_events(head, data.checked_add(8)?).find(|(id, _)| *id == 199).and_then(|(_, v)| number(&text(v)));
+    }
+    let mut xml = Vec::new();
+    if head.starts_with(&[0x1f, 0x8b]) {
+        // (cut off in the middle, which is an error at the end: what came out before it is what is looked at)
+        let _ = flate2::read::GzDecoder::new(head).take(2048).read_to_end(&mut xml);
+    } else {
+        xml.extend_from_slice(&head[..head.len().min(2048)]);
+    }
+    let xml = String::from_utf8_lossy(&xml);
+    number(&attribute(&xml[xml.find("<Ableton ")?..], "Creator")?)
+}
+
 /// The value of an attribute in the text of a tag, its five named characters put back.
 fn attribute(tag: &str, name: &str) -> Option<String> {
     let from = tag.find(&format!(" {name}=\""))? + name.len() + 3;
@@ -872,6 +893,24 @@ mod tests {
         }
         // macOS' companion of a set has its extension and none of its content
         assert_eq!(summary("b.als", b"\0\x05\x16\x07\0\x02\0\0Mac OS X"), None);
+    }
+
+    #[test]
+    fn the_start_of_a_project_says_the_version_it_was_saved_with() {
+        let project = flp(&[event(199, b"24.1.1.4285\0"), event(194, &wide("Night")), event(213, &[7; 300])]);
+        assert_eq!(saved_with(&project[..60]).as_deref(), Some("24.1.1.4285"));
+        let mut xml = r#"<?xml version="1.0" encoding="UTF-8"?><Ableton MajorVersion="5" Creator="Ableton Live 12.1.5" Revision="9">"#.to_string();
+        // (numbers, so that what is packed is longer than what is read of it)
+        xml.extend((0..40_000u32).map(|n| format!("<A V=\"{}\"/>", n.wrapping_mul(2_654_435_761))));
+        let mut zipped = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        std::io::Write::write_all(&mut zipped, xml.as_bytes()).unwrap();
+        let zipped = zipped.finish().unwrap();
+        assert!(zipped.len() > rf_core::filetype::HEAD);
+        assert_eq!(saved_with(&zipped[..rf_core::filetype::HEAD]).as_deref(), Some("12.1.5"));
+        assert_eq!(saved_with(xml.as_bytes()).as_deref(), Some("12.1.5"));
+        for nothing in [&b""[..], b"FLhd", b"FLhd\xff\xff\xff\xff", b"\x1f\x8b", b"<Ableton Creator=\"", b"plain words"] {
+            assert_eq!(saved_with(nothing), None);
+        }
     }
 
     fn midi_file(division: u16, tracks: &[&[u8]]) -> Vec<u8> {

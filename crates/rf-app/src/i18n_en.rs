@@ -622,6 +622,8 @@ pub const EN: &[(&str, &str)] = &[
     ("Her ekranda bir Dock varken Başlat düğmesi yalnızca ana ekranın Dock'unda durur ve Başlat her zaman orada açılır.", "With a Dock on every screen, the Start button is on the main screen's Dock only, and Start always opens there."),
     ("Otomatik gizleme açıkken imleç Dock'tan ayrıldıktan sonra ne kadar beklenip saklanacağı.", "With auto-hide on, how long the Dock stays after the mouse leaves it."),
     ("Başka bir uygulama seç", "Choose another app"),
+    ("{app} (bununla kaydedildi)", "{app} (saved with this version)"),
+    ("Adını düzelt: {name}", "Fix the name: {name}"),
     ("Başka seçenek yok", "No more options"),
     ("Çıkar", "Extract"),
     ("Çift panel", "Dual pane"),

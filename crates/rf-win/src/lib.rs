@@ -162,6 +162,7 @@ pub mod shell_window;
 pub mod shellhost;
 pub mod sta;
 pub mod stayup;
+pub mod suggest;
 pub mod switcher;
 pub mod holders;
 pub mod removal;

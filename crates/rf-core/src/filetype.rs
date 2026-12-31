@@ -144,6 +144,39 @@ pub fn true_ext(ext: &str, head: &[u8]) -> Option<&'static str> {
     (!named.contains(&real)).then_some(real)
 }
 
+/// The common types of the same kind as `ext`, itself among them where it is one. A program that opens `.aiff` registers itself for
+/// `.wav`: asking for the programs of these finds the ones a rare type's own list leaves out. Empty when nothing near is known.
+pub fn kin(ext: &str) -> &'static [&'static str] {
+    const KIN: &[(&[&str], &[&str])] = &[
+        (
+            &["wav", "mp3"],
+            &["wav", "mp3", "flac", "aif", "aiff", "aifc", "ogg", "oga", "opus", "m4a", "m4b", "aac", "wma", "ape", "wv", "caf", "au", "snd", "w64", "rf64", "ac3", "dts", "mka", "amr", "mp2"],
+        ),
+        (&["mid"], &["mid", "midi", "kar", "rmi"]),
+        (&["mp4", "mkv"], &["mp4", "mkv", "mov", "avi", "webm", "m4v", "wmv", "flv", "mpg", "mpeg", "m2v", "ts", "mts", "m2ts", "vob", "ogv", "3gp", "mxf", "rm", "rmvb", "asf"]),
+        (
+            &["png", "psd"],
+            &[
+                "png", "apng", "psd", "psb", "jpg", "jpeg", "jpe", "jfif", "gif", "webp", "bmp", "tif", "tiff", "tga", "dds", "exr", "hdr", "heic", "heif", "avif", "jxl", "jp2", "ico", "pcx", "ppm", "pgm",
+                "pbm", "pnm", "qoi", "xcf", "cr2", "cr3", "nef", "arw", "dng", "orf", "rw2", "raf",
+            ],
+        ),
+        (&["svg", "ai"], &["svg", "svgz", "ai", "eps", "ps", "cdr", "emf", "wmf"]),
+        (&["obj", "fbx", "glb", "stl"], &["obj", "stl", "ply", "fbx", "gltf", "glb", "3ds", "dae", "usd", "usda", "usdc", "usdz", "abc", "3mf", "blend"]),
+        (
+            &["zip", "7z"],
+            &["zip", "7z", "rar", "cab", "arj", "lzh", "lha", "wim", "tar", "gz", "tgz", "xz", "zst", "bz2", "z", "lzma", "iso", "img", "deb", "rpm", "dmg", "cpio", "jar", "nupkg", "vsix", "xpi", "crx", "whl"],
+        ),
+        (&["db", "sqlite"], &["db", "sqlite", "sqlite3", "db3", "s3db"]),
+        (&["xlsx", "csv"], &["xlsx", "xls", "csv", "tsv", "tab", "ods"]),
+        (&["docx"], &["docx", "doc", "odt", "rtf", "dot", "dotx", "wpd", "pages"]),
+        (&["pptx"], &["pptx", "ppt", "odp", "pps", "ppsx", "key"]),
+        (&["epub"], &["epub", "mobi", "azw3", "fb2"]),
+        (&["ttf"], &["ttf", "otf", "ttc", "woff", "woff2"]),
+    ];
+    KIN.iter().find(|k| k.1.contains(&ext)).map_or(&[], |k| k.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -195,6 +228,18 @@ mod tests {
         for name in ["", "jpg", "pdf"] {
             assert_eq!(true_ext(name, b"MZ\x90\0\x03"), None);
             assert_eq!(true_ext(name, b"PK\x03\x04....META-INF/MANIFEST.MF"), None);
+        }
+    }
+
+    #[test]
+    fn a_rare_type_has_the_common_ones_of_its_kind_as_kin() {
+        assert_eq!(kin("aiff"), ["wav", "mp3"]);
+        assert_eq!(kin("3ds"), ["obj", "fbx", "glb", "stl"]);
+        assert!(kin("flp").is_empty() && kin("").is_empty());
+        // what the bytes can tell a nameless file to be has programs too, but for the types of one program and those Windows itself opens
+        let alone = ["pdf", "flp", "fxp", "sf2", "nksf", "torrent", "exe", "lnk", "jar"];
+        for (_, _, ext) in MARKS {
+            assert!(!kin(ext).is_empty() || alone.contains(ext), "{ext}");
         }
     }
 

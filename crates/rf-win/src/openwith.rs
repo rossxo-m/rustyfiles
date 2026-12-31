@@ -47,15 +47,20 @@ pub struct App {
 /// handler stands once by its identity and nameless rows are left out. Call on a thread
 /// with COM (see the module note).
 pub fn handlers(ext: &str) -> Vec<App> {
+    let out = recommended(ext);
+    if out.is_empty() { listed(ext, ASSOC_FILTER_NONE) } else { out }
+}
+
+/// The recommended ones of [`handlers`] alone: empty for a type no program says it opens.
+pub fn recommended(ext: &str) -> Vec<App> {
+    listed(ext, ASSOC_FILTER_RECOMMENDED)
+}
+
+fn listed(ext: &str, filter: windows::Win32::UI::Shell::ASSOC_FILTER) -> Vec<App> {
     crate::shell::ensure_com();
     let mut out: Vec<App> = Vec::new();
-    for app in enumerate(ext, ASSOC_FILTER_RECOMMENDED) {
+    for app in enumerate(ext, filter) {
         push_handler(&mut out, app);
-    }
-    if out.is_empty() {
-        for app in enumerate(ext, ASSOC_FILTER_NONE) {
-            push_handler(&mut out, app);
-        }
     }
     for app in &mut out {
         app.icon = app_icon(&app.icon_location, app.icon_index);
