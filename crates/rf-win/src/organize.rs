@@ -143,14 +143,20 @@ pub struct RunOptions {
     pub cap: usize,
     /// Now, Unix milliseconds (passed in so tests can say).
     pub now_ms: i64,
+    /// The folder an archive lies unpacked in, whole and unchanged. Asked again right before the archive goes; this crate cannot open
+    /// one, so until it is given the answer is "nowhere" and the archive stays.
+    pub unpacked: UnpackedIn,
 }
+
+/// The archive, and whether to stop looking.
+pub type UnpackedIn = fn(&Path, &dyn Fn() -> bool) -> Option<PathBuf>;
 
 impl RunOptions {
     pub fn manual(now_ms: i64) -> Self {
-        Self { automatic: false, cap: usize::MAX, now_ms }
+        Self { automatic: false, cap: usize::MAX, now_ms, unpacked: |_, _| None }
     }
     pub fn automatic(now_ms: i64) -> Self {
-        Self { automatic: true, cap: AUTO_CAP, now_ms }
+        Self { automatic: true, cap: AUTO_CAP, ..Self::manual(now_ms) }
     }
 }
 
@@ -506,7 +512,7 @@ pub fn run(steps: &[Step], opts: &RunOptions, recycler: &dyn Recycler, progress:
     rep.deferred_by_cap = steps.len() - take;
     let mut bin: Vec<&Step> = Vec::new();
     // (asked before anything moves: a rule of the same run may put the original away as well)
-    let alone: Vec<bool> = steps[..take].iter().map(|st| !still_kept(st)).collect();
+    let alone: Vec<bool> = steps[..take].iter().map(|st| !still_kept(st, opts, &|| cancel.load(Ordering::Relaxed))).collect();
     for (i, st) in steps[..take].iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
             rep.cancelled = true;
@@ -745,20 +751,34 @@ pub fn find_copies(facts: &mut [FileFact], cancelled: &dyn Fn() -> bool) {
         if cancelled() {
             return;
         }
-        f.copy_of = copy_sources(&f.name).into_iter().map(|n| f.path.with_file_name(n)).find(|o| {
-            let on_disk = std::fs::symlink_metadata(verbatim(o)).is_ok_and(|m| {
-                use std::os::windows::fs::MetadataExt;
-                let away = attrs::OFFLINE | attrs::RECALL_ON_OPEN | attrs::RECALL_ON_DATA_ACCESS;
-                m.is_file() && m.len() == f.size && m.file_attributes() & away == 0
-            });
-            on_disk && matches!(rf_core::panecompare::same_content(&verbatim(&f.path), &verbatim(o), &mut |_| {}, cancelled), Ok(Some(true)))
-        });
+        f.copy_of = copy_sources(&f.name).into_iter().map(|n| f.path.with_file_name(n)).find(|o| size_here(o) == Some(f.size) && same_bytes(&f.path, o, cancelled));
     }
 }
 
-/// Is what a step counts on ([`Step::kept`]) still there: the folder, or the original at the size it had?
-fn still_kept(st: &Step) -> bool {
-    st.kept.as_ref().is_none_or(|k| std::fs::metadata(verbatim(k)).is_ok_and(|m| m.is_dir() || m.len() == st.size))
+/// The size of a file whose content is on this disk. `None` when there is none, and for a folder, a link, and a file kept in the cloud
+/// only, since reading that one downloads it.
+pub fn size_here(p: &Path) -> Option<u64> {
+    use std::os::windows::fs::MetadataExt;
+    let away = attrs::OFFLINE | attrs::RECALL_ON_OPEN | attrs::RECALL_ON_DATA_ACCESS;
+    std::fs::symlink_metadata(verbatim(p)).ok().filter(|m| m.is_file() && m.file_attributes() & away == 0).map(|m| m.len())
+}
+
+fn same_bytes(a: &Path, b: &Path, cancelled: &dyn Fn() -> bool) -> bool {
+    matches!(rf_core::panecompare::same_content(&verbatim(a), &verbatim(b), &mut |_| {}, cancelled), Ok(Some(true)))
+}
+
+/// Is what a step counts on ([`Step::kept`]) still so? Looked at anew, not only whether something is there: a preview can stay open for
+/// long, and the original be changed or the unpacked files deleted meanwhile.
+fn still_kept(st: &Step, opts: &RunOptions, cancelled: &dyn Fn() -> bool) -> bool {
+    let Some(kept) = &st.kept else { return true };
+    // (a file that is gone itself is told as that, by `inspect`)
+    if !exists(&st.source) {
+        return true;
+    }
+    if std::fs::metadata(verbatim(kept)).is_ok_and(|m| m.is_dir()) {
+        return (opts.unpacked)(&st.source, cancelled).is_some();
+    }
+    size_here(kept).is_some() && same_bytes(&st.source, kept, cancelled)
 }
 
 /// Can the folder be opened to list its files? `None`: yes. Otherwise the reason, from the system
@@ -1578,6 +1598,35 @@ mod tests {
         let rep = go(&steps, &RunOptions::manual(now()), &FakeBin::new(&d));
         assert!(copy.exists() && rep.record.count() == 0);
         assert_eq!(rep.skipped, [Skip { path: copy, why: Why::OnlyOne }]);
+    }
+
+    #[test]
+    fn a_copy_stays_when_its_original_was_changed_after_the_preview() {
+        let d = Dir::new("copies-changed");
+        let original = d.write("a.txt", "same");
+        let copy = d.write("a (1).txt", "same");
+        let steps = copies_plan(&d, vec![]);
+        std::fs::write(&original, "SAME").unwrap();
+        let rep = go(&steps, &RunOptions::manual(now()), &FakeBin::new(&d));
+        assert!(copy.exists());
+        assert_eq!(rep.skipped, [Skip { path: copy, why: Why::OnlyOne }]);
+    }
+
+    #[test]
+    fn an_archive_goes_only_while_it_is_unpacked() {
+        let d = Dir::new("unpacked-late");
+        let archive = d.write("pack.zip", "zip");
+        let mut steps = copies_plan(&d, vec![rule(&d.0, "Zips", vec![ext(&["zip"])], Action::Recycle)]);
+        assert_eq!(steps.len(), 1);
+        steps[0].kept = Some(d.0.clone());
+        let mut opts = RunOptions::manual(now());
+        // the folder is there as ever, and the files that were unpacked into it are not
+        let rep = go(&steps, &opts, &FakeBin::new(&d));
+        assert_eq!(rep.skipped, [Skip { path: archive.clone(), why: Why::OnlyOne }]);
+        assert!(archive.exists());
+        opts.unpacked = |archive, _| archive.parent().map(Path::to_path_buf);
+        let rep = go(&steps, &opts, &FakeBin::new(&d));
+        assert!(rep.skipped.is_empty() && rep.record.recycled.len() == 1, "{rep:?}");
     }
 
     #[test]

@@ -1,4 +1,7 @@
-//! Archives that are unpacked already: every file in them lies beside them, at the size the archive says.
+//! Archives that are unpacked already: every file in them lies beside them with the same content.
+//!
+//! WHY the content and not the size alone: two scans of one page size are the same size, a file can be changed without getting longer, and
+//! an unpacker that was stopped can leave a file at its full length with nothing in it. The archive then has the only good one.
 
 use std::path::{Component, Path, PathBuf};
 
@@ -29,17 +32,28 @@ fn worth_a_look(f: &FileFact) -> bool {
     name.ends_with(".7z") || ([".tar", ".tar.gz", ".tgz", ".tar.xz", ".tar.bz2", ".tar.zst"].iter().any(|s| name.ends_with(s)) && f.size <= TAR_MAX)
 }
 
+/// Whether this member has to be on the disk for the archive to be unpacked.
+fn counts(e: &ArchiveEntry) -> bool {
+    !e.is_dir && !is_litter(&e.path)
+}
+
+/// A link is no file to compare, and a name that leaves the folder was never written as it stands. (Such a name is not even looked for:
+/// it can be one of another computer.)
+fn is_plain(e: &ArchiveEntry) -> bool {
+    !e.is_link && Path::new(&e.path).components().all(|c| matches!(c, Component::Normal(_)))
+}
+
 /// The folder all files of the archive are in: the one named after it, or the archive's own folder ("Extract here", or a
-/// folder that was inside it). `size_of` gives a file's size, None when there is no such file.
-fn folder_with_all(archive: &Path, entries: &[ArchiveEntry], size_of: &dyn Fn(&Path) -> Option<u64>) -> Option<PathBuf> {
-    let files: Vec<&ArchiveEntry> = entries.iter().filter(|e| !e.is_dir && !is_litter(&e.path)).collect();
-    // (a link is no file to compare, and a name that leaves the folder was never written as it stands)
-    let plain = |e: &&ArchiveEntry| !e.is_link && Path::new(&e.path).components().all(|c| matches!(c, Component::Normal(_)));
-    if files.is_empty() || !files.iter().all(plain) {
+/// folder that was inside it). `size_of` gives a file's size, None when there is no such file, and `sum_of` its checksum.
+fn folder_with_all(archive: &Path, entries: &[(ArchiveEntry, Option<u32>)], size_of: &dyn Fn(&Path) -> Option<u64>, sum_of: &dyn Fn(&Path) -> Option<u32>) -> Option<PathBuf> {
+    let files: Vec<&(ArchiveEntry, Option<u32>)> = entries.iter().filter(|(e, _)| counts(e)).collect();
+    if files.is_empty() || !files.iter().all(|(e, _)| is_plain(e)) {
         return None;
     }
     let here = archive.parent()?;
-    let has_all = |dir: &Path| files.iter().all(|e| size_of(&dir.join(&e.path)) == Some(e.size));
+    // (all the sizes first: they cost nothing, and mostly say no. An empty file has no checksum in a 7z)
+    let same = |dir: &Path, (e, sum): &(ArchiveEntry, Option<u32>)| e.size == 0 || sum.is_some() && *sum == sum_of(&dir.join(&e.path));
+    let has_all = |dir: &Path| files.iter().all(|(e, _)| size_of(&dir.join(&e.path)) == Some(e.size)) && files.iter().all(|f| same(dir, f));
     let named = here.join(crate::ops::archive_stem(archive));
     if has_all(&named) {
         return Some(named);
@@ -49,20 +63,28 @@ fn folder_with_all(archive: &Path, entries: &[ArchiveEntry], size_of: &dyn Fn(&P
     }
     // say the one folder it made, if it made one
     let first = |e: &ArchiveEntry| e.path.split_once('/').map(|(d, _)| d.to_string());
-    let top = first(files[0]).filter(|t| files.iter().all(|e| first(e).as_deref() == Some(t)));
+    let top = first(&files[0].0).filter(|t| files.iter().all(|(e, _)| first(e).as_deref() == Some(t)));
     Some(top.map_or_else(|| here.to_path_buf(), |t| here.join(t)))
+}
+
+/// The folder the archive is unpacked in, whole and unchanged; `None` when it is not, and when that cannot be told (it needs a password).
+/// Asked for the preview, and once more right before the archive goes. Blocking: it reads the unpacked files.
+pub fn folder_of(archive: &Path, cancelled: &dyn Fn() -> bool) -> Option<PathBuf> {
+    let size_of = rf_win::organize::size_here;
+    let here = archive.parent()?;
+    let named = here.join(crate::ops::archive_stem(archive));
+    let mut is_somewhere = |e: &ArchiveEntry| !counts(e) || is_plain(e) && [&*named, here].iter().any(|dir| size_of(&dir.join(&e.path)) == Some(e.size));
+    let entries = rf_archive::checksums(archive, cancelled, &mut is_somewhere).ok()??;
+    folder_with_all(archive, &entries, &size_of, &|p| rf_archive::checksum_of_file(p, cancelled).ok())
 }
 
 /// Fills in [`FileFact::unpacked_to`]. Blocking: it opens every archive among the files.
 pub fn find(facts: &mut [FileFact], cancelled: &dyn Fn() -> bool) {
-    let size_of = |p: &Path| std::fs::symlink_metadata(p).ok().filter(|m| m.is_file()).map(|m| m.len());
     for f in facts.iter_mut().filter(|f| worth_a_look(f)) {
         if cancelled() {
             return;
         }
-        // (one that cannot be listed, for want of a password say, is one we know nothing about)
-        let Ok(entries) = rf_archive::list(&f.path) else { continue };
-        f.unpacked_to = folder_with_all(&f.path, &entries, &size_of);
+        f.unpacked_to = folder_of(&f.path, cancelled);
     }
 }
 
@@ -75,9 +97,48 @@ mod tests {
         ArchiveEntry { path: path.into(), size, packed: 0, is_dir: path.ends_with('/'), modified_ms: 0, encrypted: false, is_link: false }
     }
 
+    /// Every file, in the archive and on the disk, has its size as its checksum too.
     fn look(entries: &[ArchiveEntry], disk: &[(&str, u64)]) -> Option<PathBuf> {
         let dl = Path::new("dl");
-        folder_with_all(&dl.join("pack.zip"), entries, &|p| disk.iter().find(|(n, _)| dl.join(n) == p).map(|(_, s)| *s))
+        let entries: Vec<_> = entries.iter().map(|e| (e.clone(), Some(e.size as u32))).collect();
+        let size_of = |p: &Path| disk.iter().find(|(n, _)| dl.join(n) == p).map(|(_, s)| *s);
+        folder_with_all(&dl.join("pack.zip"), &entries, &size_of, &|p| size_of(p).map(|s| s as u32))
+    }
+
+    /// A folder with `a.txt` and `b.txt` packed as `pack.zip` beside it and unpacked again, as `pack` and right here.
+    fn unpacked(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("rf-unpacked-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("pack")).unwrap();
+        for dir in [d.join("pack"), d.clone()] {
+            std::fs::write(dir.join("a.txt"), "first").unwrap();
+            std::fs::write(dir.join("b.txt"), "second").unwrap();
+        }
+        let files = [d.join("a.txt"), d.join("b.txt")];
+        rf_archive::compress(&files, &d.join("pack.zip"), rf_archive::Format::Zip, 1, &mut |_| {}, &|| false).unwrap();
+        d
+    }
+
+    #[test]
+    fn a_file_changed_without_getting_longer_keeps_its_archive() {
+        let d = unpacked("changed");
+        let look = || folder_of(&d.join("pack.zip"), &|| false);
+        assert_eq!(look(), Some(d.join("pack")));
+        std::fs::write(d.join("pack").join("b.txt"), "SECOND").unwrap();
+        assert_eq!(look(), Some(d.clone()), "the ones right here are still the same");
+        std::fs::write(d.join("a.txt"), "\0\0\0\0\0").unwrap();
+        assert_eq!(look(), None);
+        assert_eq!(folder_of(&d.join("no.zip"), &|| false), None);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn a_member_without_a_checksum_is_not_taken_for_the_file_on_the_disk() {
+        let dl = Path::new("dl");
+        let with = |sum| folder_with_all(&dl.join("p.zip"), &[(file("a.txt", 5), sum)], &|_| Some(5), &|_| Some(7));
+        assert!(with(Some(7)).is_some());
+        assert_eq!(with(Some(8)), None);
+        assert_eq!(with(None), None);
     }
 
     #[test]

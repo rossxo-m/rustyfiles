@@ -208,9 +208,19 @@ pub fn now_ms() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
 }
 
+/// Whether this is a further part of a split archive (`x.r00`, `x.z01`, `x.7z.002`). They go where the archive goes: one of a set alone
+/// cannot be unpacked.
+fn is_part(ext: &str) -> bool {
+    let digits = ext.strip_prefix(['r', 'z']).unwrap_or(ext);
+    ext.len() == 3 && digits.len() >= 2 && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
 /// The kind of a file from its (lower-case) extension: the same categories the icons use.
 pub fn classify(ext: &str) -> FileKind {
     use crate::icons::Category as C;
+    if is_part(ext) {
+        return FileKind::Archive;
+    }
     match crate::icons::category_for_ext(ext) {
         C::Image => FileKind::Image,
         C::Video => FileKind::Video,
@@ -458,12 +468,21 @@ pub fn organize_folder(dir: PathBuf, window: &mut Window, cx: &mut App) {
 pub fn clean_up_downloads(window: &mut Window, cx: &mut App) {
     ensure(cx);
     let Some(dir) = downloads_dir() else { return };
-    let mut rules = rules_of_folder(&cx.global::<Organizer>().file, &dir);
-    // (added to the list before: those are the ones to go by, with what the user has made of them)
-    let ready: Vec<Rule> = downloads_rules().into_iter().filter(|r| !rules.iter().any(|own| own.name == r.name)).collect();
-    rules.extend(ready);
+    let rules = clean_up_rules(&cx.global::<Organizer>().file, &dir, downloads_rules());
     let subfolders = rules.iter().any(|r| r.subfolders);
     open_preview(rf_core::history::display_name(&dir), rules, Source::Scan { root: dir, subfolders }, window, cx);
+}
+
+/// The user's own rules of `dir`, then those of the `ready`-made ones that are not among them. One the user has added and switched off
+/// is off here as well.
+fn clean_up_rules(file: &RulesFile, dir: &Path, ready: Vec<Rule>) -> Vec<Rule> {
+    let mut rules = rules_of_folder(file, dir);
+    rules.extend(ready.into_iter().filter(|r| !has_rule_like(file, r)));
+    rules
+}
+
+fn has_rule_like(file: &RulesFile, r: &Rule) -> bool {
+    file.rules.iter().any(|own| own.name == r.name && norm(&own.folder) == norm(&r.folder))
 }
 
 /// Puts the ready-made clean-up into the user's own rules, after those that are there, to be changed like any other. Rules of the
@@ -471,7 +490,7 @@ pub fn clean_up_downloads(window: &mut Window, cx: &mut App) {
 pub fn add_downloads_rules(cx: &mut App) {
     update(cx, |f| {
         for r in downloads_rules() {
-            if !f.rules.iter().any(|own| own.name == r.name && norm(&own.folder) == norm(&r.folder)) {
+            if !has_rule_like(f, &r) {
                 f.add(r);
             }
         }
@@ -537,7 +556,8 @@ pub fn start_run(spec: RunSpec, cx: &mut App) {
         title,
         move |t| {
             let recycler = rf_win::organize::ShellRecycler { tracker: t.clone() };
-            let opts = if automatic { rf_win::organize::RunOptions::automatic(now_ms()) } else { rf_win::organize::RunOptions::manual(now_ms()) };
+            let mut opts = if automatic { rf_win::organize::RunOptions::automatic(now_ms()) } else { rf_win::organize::RunOptions::manual(now_ms()) };
+            opts.unpacked = unpacked::folder_of;
             let progress = |done: usize, total: usize, name: &str| (t.on_progress)(total as u32, done as u32, (!name.is_empty()).then(|| name.to_string()));
             let rep = rf_win::organize::run(&steps, &opts, &recycler, &progress, &t.cancel);
             // Only a run the user started goes on the Ctrl+Z stack. One that ran by itself in the

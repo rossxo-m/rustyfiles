@@ -5327,10 +5327,14 @@ pub mod organize {
     }
 
     #[derive(Debug, Clone)]
-    pub struct RunOptions { pub automatic: bool, pub cap: usize, pub now_ms: i64 }
+    pub struct RunOptions { pub automatic: bool, pub cap: usize, pub now_ms: i64, pub unpacked: UnpackedIn }
+    pub type UnpackedIn = fn(&Path, &dyn Fn() -> bool) -> Option<PathBuf>;
     impl RunOptions {
-        pub fn manual(now_ms: i64) -> Self { Self { automatic: false, cap: usize::MAX, now_ms } }
-        pub fn automatic(now_ms: i64) -> Self { Self { automatic: true, cap: AUTO_CAP, now_ms } }
+        pub fn manual(now_ms: i64) -> Self { Self { automatic: false, cap: usize::MAX, now_ms, unpacked: |_, _| None } }
+        pub fn automatic(now_ms: i64) -> Self { Self { automatic: true, cap: AUTO_CAP, ..Self::manual(now_ms) } }
+    }
+    pub fn size_here(p: &Path) -> Option<u64> {
+        std::fs::symlink_metadata(p).ok().filter(|m| m.is_file()).map(|m| m.len())
     }
 
     pub struct ShellRecycler { pub tracker: Arc<crate::fileops::Tracker> }

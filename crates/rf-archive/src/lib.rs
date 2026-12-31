@@ -59,6 +59,7 @@
 mod names;
 mod timeconv;
 mod convert;
+mod checksums;
 mod collision;
 mod direct;
 mod edit;
@@ -888,6 +889,8 @@ fn map_7z_pw(e: sevenz_rust2::Error, opts: &Options) -> anyhow::Error {
 }
 
 // ---------------------------------------------------------------- list
+
+pub use checksums::{checksum_of_file, checksums};
 
 /// Lists the archive contents for a preview. zip / 7z read only the central directory; tar
 /// streams must be decompressed end to end (can be slow for huge archives).

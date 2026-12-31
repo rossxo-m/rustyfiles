@@ -1,5 +1,5 @@
 // (not `use super::*`: gpui's own `test` attribute would come with it)
-use super::{Problem, Rule, Source, blank_rule, classify, editor, from_outcome, kind_labels, make_plan, mark_undone, plural, refusal, result_title, rules_of_folder, starter_rule, was_undone};
+use super::{Problem, Rule, Source, blank_rule, classify, clean_up_rules, editor, from_outcome, kind_labels, make_plan, mark_undone, plural, refusal, result_title, rules_of_folder, starter_rule, was_undone};
 use rf_core::organize::store::RulesFile;
 use rf_core::organize::{Action, Condition, FileKind, ProtectedPaths};
 use std::path::{Path, PathBuf};
@@ -52,6 +52,31 @@ fn the_apps_file_categories_decide_the_kind() {
     assert_eq!(classify("txt"), FileKind::Document);
     assert_eq!(classify("rs"), FileKind::Other);
     assert_eq!(classify(""), FileKind::Other);
+}
+
+#[test]
+fn every_part_of_a_split_archive_is_an_archive() {
+    // (one part that stays behind makes the others useless)
+    for part in ["rar", "r00", "r17", "zip", "z01", "7z", "001", "012"] {
+        assert_eq!(classify(part), FileKind::Archive, "{part}");
+    }
+    for other in ["r0", "r1a", "z", "01", "0001", "x01"] {
+        assert_ne!(classify(other), FileKind::Archive, "{other}");
+    }
+}
+
+#[test]
+fn a_ready_made_rule_the_user_switched_off_stays_off() {
+    let dir = PathBuf::from("/home/me/Downloads");
+    let rule = |name: &str| Rule { name: name.into(), ..blank_rule(dir.clone()) };
+    let names = |rules: Vec<Rule>| rules.into_iter().map(|r| r.name).collect::<Vec<_>>();
+    let ready = || vec![rule("Copies"), rule("Installers")];
+    let mut file = RulesFile::default();
+    assert_eq!(names(clean_up_rules(&file, &dir, ready())), ["Copies", "Installers"]);
+    let id = file.add(rule("Installers"));
+    assert_eq!(names(clean_up_rules(&file, &dir, ready())), ["Installers", "Copies"], "the user's own, once");
+    file.rules.iter_mut().find(|r| r.id == id).unwrap().enabled = false;
+    assert_eq!(names(clean_up_rules(&file, &dir, ready())), ["Copies"]);
 }
 
 #[test]
