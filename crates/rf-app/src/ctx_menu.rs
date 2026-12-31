@@ -1091,6 +1091,13 @@ impl FolderView {
         } else if mp.compress && in_archive && let Some(archive) = crate::archive_view::archive_of_all(items) {
             // files and folders inside an open archive: only what is selected comes out (issue 6925)
             v.push(extract_members_item(items, &archive, cx));
+        } else if mp.compress
+            && !in_archive
+            && !items.is_empty()
+            && items.iter().all(|p| rf_win::unzip::only_elsewhere(p) && p.is_file())
+            && let Some(row) = extract_elsewhere_item(items)
+        {
+            v.push(row);
         }
         raise(&mut v, extract_from, &mut type_at);
         // in a tag's view: take that tag off here, without going to the item's folder (issue 469)
@@ -2533,19 +2540,75 @@ fn extract_menu(items: &[PathBuf]) -> Vec<Item> {
         let list = list.clone();
         Item::action(label, icon(ic), move |_, cx| crate::status_center::extract_to(cx, list.clone(), to.clone()))
     };
-    let named = if items.len() > 1 {
+    let pick = list.clone();
+    let mut rows = vec![
+        act(t!("Buraya çıkar").to_string(), L::FolderDown, ExtractTo::Here),
+        act(t!("Akıllı çıkar").to_string(), L::Zap, ExtractTo::Smart),
+        act(extract_named_label(items), L::FolderInput, ExtractTo::Named),
+        Item::action(t!("Şuraya çıkar…"), icon(L::FolderSearch), move |_, cx| crate::status_center::extract_pick(cx, pick.clone())),
+    ];
+    let programs = unzipper_rows(items);
+    if !programs.is_empty() {
+        rows.push(Item::Separator);
+        rows.extend(programs);
+    }
+    rows
+}
+
+fn extract_named_label(items: &[PathBuf]) -> String {
+    if items.len() > 1 {
         t!("Her birini kendi klasörüne çıkar").to_string()
     } else {
         // the folder's own separator after its name: "archive/" on Linux and macOS, it said "archive\" there
         format!("{} {}{}", t!("Klasöre çıkar:"), items.first().map(|i| crate::ops::archive_stem(i)).unwrap_or_default(), std::path::MAIN_SEPARATOR)
-    };
-    let pick = list.clone();
-    vec![
-        act(t!("Buraya çıkar").to_string(), L::FolderDown, ExtractTo::Here),
-        act(t!("Akıllı çıkar").to_string(), L::Zap, ExtractTo::Smart),
-        act(named, L::FolderInput, ExtractTo::Named),
-        Item::action(t!("Şuraya çıkar…"), icon(L::FolderSearch), move |_, cx| crate::status_center::extract_pick(cx, pick.clone())),
-    ]
+    }
+}
+
+/// "Open in 7-Zip" and the like: a row for each unzip program the user has that reads all of `items`.
+fn unzipper_rows(items: &[PathBuf]) -> Vec<Item> {
+    let readers = rf_win::unzip::installed().iter().filter(|u| items.iter().all(|p| u.reads(p)));
+    readers
+        .map(|u| {
+            let (exe, items) = (u.exe.to_string_lossy().into_owned(), items.to_vec());
+            Item::action(t!("{app} ile aç").replace("{app}", u.name), icon(L::Package), move |_, cx| {
+                let exe = exe.clone();
+                // an archive inside an archive is extracted first
+                crate::archive_view::with_real_items(cx, items.clone(), move |real| {
+                    std::thread::spawn(move || {
+                        for f in &real {
+                            if let Err(e) = rf_win::openrules::open_in(&exe, f) {
+                                log::warn!("open with {exe:?}: {e:#}");
+                            }
+                        }
+                    });
+                    Ok(())
+                });
+            })
+        })
+        .collect()
+}
+
+/// The "Çıkar" row for archives rustyfiles does not read itself (`.cab`, `.msi`, `.dmg`): 7-Zip extracts them, and the unzip programs
+/// that know them open them. `None` when there is no such program.
+fn extract_elsewhere_item(items: &[PathBuf]) -> Option<Item> {
+    let mut rows = Vec::new();
+    if rf_win::unzip::can_extract() {
+        let list = items.to_vec();
+        rows.push(Item::action(extract_named_label(items), icon(L::FolderInput), move |_, _| {
+            let list = list.clone();
+            std::thread::spawn(move || {
+                if let Err(e) = rf_win::unzip::extract(&list) {
+                    log::warn!("extract with 7-Zip: {e:#}");
+                }
+            });
+        }));
+    }
+    let programs = unzipper_rows(items);
+    if !rows.is_empty() && !programs.is_empty() {
+        rows.push(Item::Separator);
+    }
+    rows.extend(programs);
+    (!rows.is_empty()).then(|| Item::sub(t!("Çıkar"), icon(L::FolderOutput), rows))
 }
 
 /// The "Çıkar" row for archives `items`: the submenu above, and a click on the row itself extracts at once, as a click on "Sıkıştır"
@@ -3633,6 +3696,14 @@ mod open_with_tests {
         let mut apps = every();
         each_once(&[], &mut apps, &mut Suggestions { unknown: true, ..Default::default() });
         assert_eq!(apps.len(), 2, "nothing better to offer");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_archive_we_read_ourselves_is_not_left_to_an_unzip_program() {
+        for ext in rf_win::unzip::MORE {
+            assert!(!rf_archive::is_supported_name(&format!("a.{ext}")), "{ext}");
+        }
     }
 }
 

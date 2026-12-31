@@ -1491,6 +1491,22 @@ pub mod suggest {
     pub fn for_file(_path: &std::path::Path) -> Suggestions { Suggestions::default() }
 }
 
+/// Windows' unzip programs, to hand an archive over to.
+pub mod unzip {
+    use std::path::{Path, PathBuf};
+    pub struct Unzipper {
+        pub name: &'static str,
+        pub exe: PathBuf,
+    }
+    impl Unzipper {
+        pub fn reads(&self, _archive: &Path) -> bool { false }
+    }
+    pub fn installed() -> &'static [Unzipper] { &[] }
+    pub fn only_elsewhere(_path: &Path) -> bool { false }
+    pub fn can_extract() -> bool { false }
+    pub fn extract(_archives: &[PathBuf]) -> anyhow::Result<()> { Ok(()) }
+}
+
 pub mod sound {
     pub fn notify() {}
     pub fn error() {}

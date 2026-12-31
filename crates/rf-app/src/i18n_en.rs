@@ -624,6 +624,7 @@ pub const EN: &[(&str, &str)] = &[
     ("Başka bir uygulama seç", "Choose another app"),
     ("{app} (bununla kaydedildi)", "{app} (saved with this version)"),
     ("Adını düzelt: {name}", "Fix the name: {name}"),
+    ("{app} ile aç", "Open in {app}"),
     ("Başka seçenek yok", "No more options"),
     ("Çıkar", "Extract"),
     ("Çift panel", "Dual pane"),

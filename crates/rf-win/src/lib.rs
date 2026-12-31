@@ -175,6 +175,7 @@ pub mod thumbs;
 pub mod tray;
 pub mod tray_wire;
 pub mod trayhost;
+pub mod unzip;
 pub mod watch;
 pub mod weather;
 // the weather from Windows' location service instead of a typed city (see the module)
