@@ -7,10 +7,6 @@ on:
     branches: [better-files, "better-files-*"]
   workflow_dispatch:
 
-concurrency:
-  group: fork-${{ github.ref }}
-  cancel-in-progress: true
-
 permissions:
   contents: read
 
@@ -27,16 +23,25 @@ jobs:
       - run: cargo test --locked -p rf-core --lib
       - run: cargo test --locked -p rf-linux
 
+  # The two big crates and the rest at the same time: one after the other they take three times as long.
   test:
     runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: app, what: "-p rf-app" }
+          - { name: win, what: "-p rf-win" }
+          - { name: rest, what: "--workspace --exclude rf-app --exclude rf-win" }
+    name: test (${{ matrix.name }})
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: fork-test
+          shared-key: fork-test-${{ matrix.name }}
           cache-on-failure: true
-      - run: cargo test --locked --workspace --no-fail-fast
+      - run: cargo test --locked ${{ matrix.what }} --no-fail-fast
 
   build:
     runs-on: windows-latest

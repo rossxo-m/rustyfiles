@@ -518,6 +518,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows paths and APIs; a Unix test comes when the Mac port uses this")]
     fn a_recycled_copy_says_which_file_stays() {
         let mut f = file(DL, "a (1).jpg");
         f.copy_of = Some(Path::new(DL).join("a.jpg"));
@@ -530,6 +531,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows paths and APIs; a Unix test comes when the Mac port uses this")]
     fn a_copy_that_gets_another_name_is_not_caught_again() {
         let mut f = file(DL, "a (1).jpg");
         f.copy_of = Some(Path::new(DL).join("a.jpg"));
