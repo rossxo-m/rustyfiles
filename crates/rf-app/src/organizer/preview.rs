@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use rf_ui::{Icon, IconName as L, tokens::icon};
 use futures::StreamExt;
@@ -34,6 +35,8 @@ pub struct PreviewView {
     scroll: UniformListScrollHandle,
     /// The user has ticked or unticked something: what joins the list later is not ticked by itself any more.
     touched: bool,
+    /// When the files that had to be opened joined the list.
+    joined: Option<Instant>,
     /// Set when the dialog goes away: a scan still running stops.
     cancel: Arc<AtomicBool>,
     _tasks: [Task<()>; 2],
@@ -82,7 +85,7 @@ impl PreviewView {
         });
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
-        Self { title, state: State::Scanning, focus, cursor: 0, scroll: UniformListScrollHandle::new(), touched: false, cancel, _tasks: [work, show] }
+        Self { title, state: State::Scanning, focus, cursor: 0, scroll: UniformListScrollHandle::new(), touched: false, joined: None, cancel, _tasks: [work, show] }
     }
 
     fn show(&mut self, news: Result<Progress, String>) {
@@ -100,12 +103,18 @@ impl PreviewView {
                 return;
             }
         };
-        let (mut checked, mut cursor) = (vec![true; plan.steps.len()], 0);
+        let mut checked = vec![true; plan.steps.len()];
         if let State::Ready { plan: old, checked: ticks, .. } = &self.state {
             checked = keep_ticks(&old.steps, ticks, &plan.steps, self.touched);
-            cursor = old.steps.get(self.cursor).and_then(|was| plan.steps.iter().position(|s| s.source == was.source)).unwrap_or(0);
+            if plan.steps.len() != old.steps.len() {
+                self.joined = Some(Instant::now());
+            }
+            // (the keyboard stays on the file it was on, and that on the screen)
+            if self.cursor > 0 {
+                self.cursor = old.steps.get(self.cursor).and_then(|was| plan.steps.iter().position(|s| s.source == was.source)).unwrap_or(0);
+                self.scroll.scroll_to_item(self.cursor, ScrollStrategy::Nearest);
+            }
         }
-        self.cursor = cursor;
         self.state = State::Ready { plan, checked, folder_problem: None, opening };
     }
 
@@ -151,7 +160,11 @@ impl PreviewView {
     }
 
     fn apply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let State::Ready { plan, checked, .. } = &self.state else { return };
+        // (not before the plan is whole, see `Progress::First`, nor with a press that was meant for the list before the last files joined it)
+        let State::Ready { plan, checked, opening: None, .. } = &self.state else { return };
+        if self.joined.is_some_and(|at| at.elapsed() < Duration::from_millis(600)) {
+            return;
+        }
         let steps: Vec<_> = plan.steps.iter().zip(checked).filter(|(_, on)| **on).map(|(s, _)| s.clone()).collect();
         if steps.is_empty() {
             return;
@@ -484,7 +497,8 @@ impl Render for PreviewView {
 
         let ready = matches!(self.state, State::Ready { .. });
         // with nothing to do the dialog only closes
-        let nothing_to_do = ready && total == 0 && looking.is_none();
+        let whole = looking.is_none();
+        let nothing_to_do = ready && total == 0 && whole;
         let status = if ready { format!("{selected} / {total} {}", t!("seçili")) } else { String::new() };
         let all_on = total > 0 && selected == total;
         let footer = h_flex()
@@ -513,7 +527,7 @@ impl Render for PreviewView {
             })
             .child(div().flex_1())
             .child(button("pv-cancel", if nothing_to_do { t!("Kapat") } else { t!("İptal") }, false, true, &p).on_click(cx.listener(|_, _, window, cx| super::close(window, cx))))
-            .child(button("pv-apply", t!("Uygula"), true, selected > 0, &p).on_click(cx.listener(|this, _, window, cx| this.apply(window, cx))));
+            .child(button("pv-apply", t!("Uygula"), true, selected > 0 && whole, &p).on_click(cx.listener(|this, _, window, cx| this.apply(window, cx))));
 
         let _ = home;
         div()
@@ -545,7 +559,7 @@ impl Render for PreviewView {
                     .child(body)
                     .children(notes_box)
                     .child(footer)
-                    .with_animation("organizer-preview-in", Animation::new(std::time::Duration::from_millis(160)).with_easing(ease_out_quint()), |el, t| el.opacity(t).mt(px(10. * (1. - t)))),
+                    .with_animation("organizer-preview-in", Animation::new(Duration::from_millis(160)).with_easing(ease_out_quint()), |el, t| el.opacity(t).mt(px(10. * (1. - t)))),
             )
     }
 }

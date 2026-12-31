@@ -5360,6 +5360,7 @@ pub mod organize {
     pub struct UndoReport { pub restored: usize, pub failed: Vec<Failure>, pub done: Record }
     pub fn undo_moves(_rec: &Record) -> UndoReport { UndoReport::default() }
     pub fn redo_moves(_rec: &Record) -> UndoReport { UndoReport::default() }
+    pub fn redo_recycle(_files: &[PathBuf], _kept: &[(PathBuf, PathBuf)], _unpacked: UnpackedIn, _recycler: &dyn Recycler, _cancelled: &dyn Fn() -> bool) -> Report { Report::default() }
     pub fn scan(_root: &Path, _subfolders: bool, _classify: fn(&str) -> FileKind, _protected: &ProtectedPaths, _cancelled: &dyn Fn() -> bool) -> Vec<FileFact> {
         Vec::new()
     }

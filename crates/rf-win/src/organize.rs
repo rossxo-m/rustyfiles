@@ -560,11 +560,7 @@ fn run_in_order(steps: &[Step], opts: &RunOptions, recycler: &dyn Recycler, prog
     }
     recycle(&bin, recycler, rep);
 
-    // (the copy of a copy before the one it was compared with: a copy's name is always longer or later than its original's)
-    doubles.sort_by_key(|st| {
-        let name = name_of(st);
-        std::cmp::Reverse((name.chars().count(), name))
-    });
+    doubles.sort_by_key(|st| copies_first(&st.source));
     for st in doubles {
         if !goes_on(st, rep) {
             return;
@@ -600,6 +596,37 @@ fn run_in_order(steps: &[Step], opts: &RunOptions, recycler: &dyn Recycler, prog
             Err(e) => rep.failed.push(Failure { path: st.source.clone(), message: e }),
         }
     }
+}
+
+/// The copy of a copy before the one it was compared with: a copy's name is always longer or later than its original's.
+fn copies_first(p: &Path) -> std::cmp::Reverse<(usize, String)> {
+    let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    std::cmp::Reverse((name.chars().count(), name))
+}
+
+/// Sends the `files` of a run that was undone to the bin again, in the run's own order (see [`run_in_order`]): first what a rule threw
+/// away, then what went only because its content is there a second time (`kept`, as in [`Record::kept`]), each right after it was compared.
+/// All of them compared first and sent together, two could each be the reason the other one goes.
+pub fn redo_recycle(files: &[PathBuf], kept: &[(PathBuf, PathBuf)], unpacked: UnpackedIn, recycler: &dyn Recycler, cancelled: &dyn Fn() -> bool) -> Report {
+    let mut rep = Report::default();
+    let stays = |p: &Path| kept.iter().find(|(f, _)| norm(f) == norm(p)).map(|(_, k)| k);
+    let (mut doubles, thrown): (Vec<PathBuf>, Vec<PathBuf>) = files.iter().cloned().partition(|p| stays(p).is_some());
+    recycle(&thrown, recycler, &mut rep);
+    doubles.sort_by_key(|p| copies_first(p));
+    for p in &doubles {
+        let there = !cancelled() && stays(p).is_some_and(|k| is_elsewhere(p, k, unpacked, cancelled));
+        // (stopped while it was compared: that says nothing about the file)
+        if cancelled() {
+            break;
+        }
+        if there {
+            recycle(std::slice::from_ref(p), recycler, &mut rep);
+        } else {
+            rep.skipped.push(Skip { path: p.clone(), why: Why::OnlyOne });
+        }
+    }
+    rep.cancelled = cancelled();
+    rep
 }
 
 /// Sends the files to the bin and writes down what went and what did not. Whether all of them went.
@@ -1275,6 +1302,34 @@ mod tests {
         std::fs::rename(&c.0, d.p("also-aside")).unwrap();
         assert_eq!(undo_moves(&redo.done).restored, 1);
         assert_eq!(std::fs::read_to_string(&c.1).unwrap(), "another");
+    }
+
+    /// An archive's file lay in the folder it was unpacked to and beside it, and the one beside it was thrown away by a rule of its own.
+    /// After the undo the folder is emptied: the archive and the file beside it are the last two.
+    #[test]
+    fn a_redo_never_throws_away_the_last_two_together() {
+        let d = Dir::new("redo-last-two");
+        let (zip, loose, inside) = (d.write("pack.zip", "zip"), d.write("setup.exe", "x"), d.write(r"pack\setup.exe", "x"));
+        let (a, b, c) = (d.write("a.txt", "same"), d.write("a (1).txt", "same"), d.write("a (2).txt", "same"));
+        fn unpacked(zip: &Path, _: &dyn Fn() -> bool) -> Option<PathBuf> {
+            let dir = zip.parent()?;
+            [dir.join("pack"), dir.to_path_buf()].into_iter().find(|p| p.join("setup.exe").exists())
+        }
+        let kept = [(zip.clone(), d.p("pack")), (b.clone(), a.clone()), (c.clone(), b.clone())];
+        let files = [zip.clone(), loose.clone(), b.clone(), c.clone()];
+        std::fs::remove_file(&inside).unwrap();
+        let bin = FakeBin::new(&d);
+        let rep = redo_recycle(&files, &kept, unpacked, &bin, &|| true);
+        assert!(rep.cancelled && !bin.sent.borrow().contains(&zip), "stopped: nothing that has to be compared goes");
+        std::fs::write(&loose, "x").unwrap();
+
+        let bin = FakeBin::new(&d);
+        let rep = redo_recycle(&files, &kept, unpacked, &FakeBin { dir: d.p("$bin2"), ..bin }, &|| false);
+        assert_eq!(rep.skipped, [Skip { path: zip.clone(), why: Why::OnlyOne }]);
+        assert!(zip.exists() && !loose.exists());
+        // (the copy of the copy went while that one was still there to compare it with)
+        assert!(a.exists() && !b.exists() && !c.exists());
+        assert!(!rep.cancelled && rep.failed.is_empty() && rep.record.recycled.len() == 3, "{rep:?}");
     }
 
     #[test]

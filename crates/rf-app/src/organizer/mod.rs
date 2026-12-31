@@ -300,7 +300,8 @@ pub enum Source {
 /// How far a plan is that somebody waits for ([`show_plan`]).
 #[derive(Debug)]
 pub enum Progress {
-    /// What happens to the files that need not be opened, and how many need to be.
+    /// What happens to the files that need not be opened, and how many need to be. Only to look at: moved now, the original of a copy or
+    /// the files of an unpacked archive would not be found beside it any more.
     First(Plan, usize),
     /// So many of those are looked at.
     Opened(usize),
@@ -328,9 +329,8 @@ impl Asks {
         self.may_be_copy(f) || self.unpacked && unpacked::worth_a_look(f)
     }
 
-    /// Opens the files. A list somebody waits for does without the `contents` of unpacked archives, which can be gigabytes: they are
-    /// compared right before an archive goes. Several files at a time then, since a virus scanner holds up each one it has not seen.
-    fn answer(self, facts: &mut [FileFact], contents: bool, cancelled: &(dyn Fn() -> bool + Sync), opened: &(dyn Fn(usize) + Sync)) {
+    /// Opens the files, so many `at_once`: a virus scanner holds up each one it has not seen, and somebody may be waiting.
+    fn answer(self, facts: &mut [FileFact], at_once: usize, cancelled: &(dyn Fn() -> bool + Sync), opened: &(dyn Fn(usize) + Sync)) {
         let todo: Vec<Mutex<&mut FileFact>> = facts.iter_mut().filter(|f| self.opens(f)).map(Mutex::new).collect();
         let (next, done) = (AtomicUsize::new(0), AtomicUsize::new(0));
         let work = || {
@@ -341,14 +341,13 @@ impl Asks {
                     rf_win::organize::find_copies(std::slice::from_mut(f), &|| cancelled());
                 }
                 if self.unpacked {
-                    unpacked::find(f, contents, &|| cancelled());
+                    unpacked::find(f, &|| cancelled());
                 }
                 opened(done.fetch_add(1, Ordering::Relaxed) + 1);
             }
         };
-        let at_once = if contents { 1 } else { todo.len().min(4) };
         std::thread::scope(|s| {
-            for _ in 1..at_once {
+            for _ in 1..at_once.min(todo.len()) {
                 s.spawn(work);
             }
             work();
@@ -374,7 +373,7 @@ impl Collected {
 /// Collects the facts and makes the plan. Blocking: run it off the UI thread.
 pub fn make_plan(rules: &[Rule], source: &Source, skip: &std::collections::HashSet<String>, protected: &ProtectedPaths, cancelled: &(dyn Fn() -> bool + Sync)) -> Plan {
     let mut c = collect(rules, source, skip, protected, cancelled);
-    Asks::of(&c.rules).answer(&mut c.facts, true, cancelled, &|_| {});
+    Asks::of(&c.rules).answer(&mut c.facts, 1, cancelled, &|_| {});
     c.plan(&c.facts, protected)
 }
 
@@ -387,7 +386,7 @@ pub fn show_plan(rules: &[Rule], source: &Source, protected: &ProtectedPaths, ca
     let (to_open, known): (Vec<FileFact>, Vec<FileFact>) = c.facts.iter().cloned().partition(|f| asks.opens(f));
     if !to_open.is_empty() {
         tell(Progress::First(c.plan(&known, protected), to_open.len()));
-        asks.answer(&mut c.facts, false, cancelled, &|n| tell(Progress::Opened(n)));
+        asks.answer(&mut c.facts, 4, cancelled, &|n| tell(Progress::Opened(n)));
     }
     if !cancelled() {
         tell(Progress::Whole(c.plan(&c.facts, protected)));
@@ -883,26 +882,20 @@ pub fn redo_run(rec: Record, cx: &mut App) {
     crate::status_center::start(cx, t!("Yineleniyor: dosya düzenleme").to_string(), move |tracker| {
         let cancel = || tracker.cancel.load(std::sync::atomic::Ordering::Relaxed);
         let mut present: Vec<PathBuf> = rec.recycled.iter().map(|(orig, _)| orig.clone()).filter(|p| rf_win::organize::exists(p)).collect();
-        // (what went because its content is there a second time goes again only while it is)
-        present.retain(|p| match rec.kept.iter().find(|(f, _)| norm(f) == norm(p)) {
-            Some((_, kept)) => rf_win::organize::is_elsewhere(p, kept, unpacked::folder_of, &cancel),
-            None => true,
-        });
-        if cancel() {
-            return Ok(false);
-        }
         let mut problems = rec.recycled.len() - present.len();
         let others = replay.leave_others(&mut present);
-        let result = if present.is_empty() { Ok(true) } else { rf_win::fileops::delete_tracked(&present, false, tracker.clone()) };
-        let recycled = tracker.results.lock().unwrap().clone();
-        if matches!(result, Ok(false)) {
-            replay.done = Record { token: rec.token, recycled, kept: rec.kept, ..Record::default() };
+        let bin = rf_win::organize::redo_recycle(&present, &rec.kept, unpacked::folder_of, &rf_win::organize::ShellRecycler { tracker: tracker.clone() }, &cancel);
+        for f in &bin.failed {
+            log::warn!("organizer redo: {}: {}", f.path.display(), f.message);
+        }
+        problems += bin.failed.len() + bin.skipped.len();
+        if bin.cancelled {
+            replay.done = Record { token: rec.token, recycled: bin.record.recycled, kept: rec.kept, ..Record::default() };
             return Ok(false);
         }
         let r = rf_win::organize::redo_moves(&rec);
         problems += r.failed.len();
-        replay.done = Record { recycled, ..r.done };
-        result?;
+        replay.done = Record { recycled: bin.record.recycled, ..r.done };
         if let Some(why) = others {
             anyhow::bail!(why);
         }
