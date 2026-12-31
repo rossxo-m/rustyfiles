@@ -121,6 +121,8 @@ fn condition_words(c: &Condition, tr: &dyn Fn(&'static str) -> String) -> String
             };
             with(key, days.to_string())
         }
+        Condition::Copy => tr(T!("yanındaki bir dosyanın aynısı olan")),
+        Condition::Unpacked => tr(T!("yanına çıkarılmış arşiv olan")),
     }
 }
 
@@ -203,12 +205,14 @@ mod tests {
                 Condition::Kind { kinds: vec![FileKind::Image, FileKind::Video] },
                 Condition::Size { cmp: Cmp::Less, bytes: 1536 },
                 Condition::Age { field: TimeField::Created, cmp: Cmp::Less, days: 7 },
+                Condition::Copy,
+                Condition::Unpacked,
             ],
             Action::Rename { template: "{year}-{name}.{ext}".into() },
         );
         assert_eq!(
             summary(&r, &id, None),
-            "adında “rapor” geçen ve adı “.bak” ile biten ve adı “*.tmp” desenine uyan ve türü resim, video olan ve boyutu 1536 B'den küçük olan ve oluşturulma tarihi 7 günden yeni olan dosyalar → yeniden adlandır: {year}-{name}.{ext}"
+            "adında “rapor” geçen ve adı “.bak” ile biten ve adı “*.tmp” desenine uyan ve türü resim, video olan ve boyutu 1536 B'den küçük olan ve oluşturulma tarihi 7 günden yeni olan ve yanındaki bir dosyanın aynısı olan ve yanına çıkarılmış arşiv olan dosyalar → yeniden adlandır: {year}-{name}.{ext}"
         );
         assert_eq!(summary(&rule(vec![], Action::MoveTo { folder: PathBuf::from(r"D:\Arşiv") }), &id, None), r"tüm dosyalar → D:\Arşiv");
     }

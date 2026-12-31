@@ -157,6 +157,7 @@ gpui::actions!(
         OpenSelectedInNewTab,
         OpenTerminalAdmin,
         OrganizeFolder,
+        CleanUpDownloads,
         ToggleAllGroups,
         OpenIconThemesFolder,
         SortNameAToZ,

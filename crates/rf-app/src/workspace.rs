@@ -17153,6 +17153,7 @@ impl Render for Workspace {
                     None => crate::organizer::not_a_folder(window, cx),
                 }
             }))
+            .on_action(cx.listener(|_, _: &CleanUpDownloads, window, cx| crate::organizer::clean_up_downloads(window, cx)))
             .on_action(cx.listener(|this, _: &OpenIconThemesFolder, window, cx| {
                 if let Some(d) = crate::settings::app_dir() {
                     let d = d.join("icon-themes");

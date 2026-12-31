@@ -13,6 +13,7 @@ fn the_texts_of_the_lower_crates_have_english_pairs() {
         (include_str!("../../../rf-core/src/organize/plan.rs"), "T!(\""),
         (include_str!("../../../rf-core/src/organize/safety.rs"), "T!(\""),
         (include_str!("../../../rf-core/src/organize/summary.rs"), "T!(\""),
+        (include_str!("../../../rf-core/src/organize/cleanup.rs"), "T!(\""),
         (include_str!("../../../rf-win/src/organize.rs"), "tx(\""),
     ];
     let have: std::collections::HashSet<&str> = crate::i18n_en::EN.iter().map(|(tr, _)| *tr).collect();

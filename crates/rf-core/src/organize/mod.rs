@@ -4,6 +4,8 @@
 //! * [`rule`]: what a rule is, how its conditions match, the template variables.
 //! * [`plan`]: rules + facts -> a list of steps (move / rename / recycle) that never overwrite.
 //! * [`safety`]: folders that may not be watched, files that must be left alone.
+//! * [`copies`]: which file a name says it is a copy of.
+//! * [`cleanup`]: the ready-made rules that clean up a downloads folder.
 //! * [`store`]: the versioned rules file.
 //! * [`summary`]: a rule said in words.
 
@@ -16,6 +18,8 @@ macro_rules! T {
     };
 }
 
+pub mod cleanup;
+pub mod copies;
 pub mod plan;
 pub mod rule;
 pub mod safety;

@@ -182,6 +182,26 @@ pub fn page(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
                 .into_any_element(),
         );
     }
+    if let Some(dir) = super::downloads_dir() {
+        out.push(
+            shell(p)
+                .child(card_body(
+                    p,
+                    L::Eraser,
+                    t!("İndirilenler'i temizle").into(),
+                    Some(t!("Aynı dosyanın kopyalarını ve zaten çıkarılmış arşivleri Geri Dönüşüm Kutusu'na gönderir, bir haftadan eski dosyaları türüne göre klasörlere koyar. Önce her adımı gösterir.").into()),
+                    Some(
+                        h_flex()
+                            .gap_2()
+                            .child(button("org-clean-add", p, t!("Kurallarıma ekle"), |_, cx| super::add_downloads_rules(cx)))
+                            .child(button("org-clean", p, t!("Önizle"), super::clean_up_downloads))
+                            .into_any_element(),
+                    ),
+                ))
+                .child(div().px_4().pb_3().pl(px(50.)).text_xs().text_color(p.text_tertiary).child(dir.display().to_string()))
+                .into_any_element(),
+        );
+    }
     let n = rules.len();
     for (i, r) in rules.iter().enumerate() {
         let refusal = super::refusal(&protected, &r.folder, r.subfolders).map(|w| w.text());

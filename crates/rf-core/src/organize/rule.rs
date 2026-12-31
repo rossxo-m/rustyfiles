@@ -93,6 +93,10 @@ pub enum Condition {
     Size { cmp: Cmp, bytes: u64 },
     /// The time field is more / less than `days` days ago.
     Age { field: TimeField, cmp: Cmp, days: u32 },
+    /// The name says it is a copy (`a (1).pdf`) and the original beside it holds the same bytes ([`FileFact::copy_of`]).
+    Copy,
+    /// An archive whose files are all unpacked beside it already ([`FileFact::unpacked_to`]).
+    Unpacked,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -158,13 +162,19 @@ pub struct FileFact {
     /// For a shortcut (.lnk): the folder or file it points to. A shortcut to a rule's own
     /// destination stays where it is.
     pub link_target: Option<PathBuf>,
+    /// Kept in the cloud only: reading it would download it, so nothing looks inside.
+    pub online_only: bool,
+    /// The file beside it that holds the same. Filled in only when a rule asks ([`Condition::Copy`]): it takes reading both.
+    pub copy_of: Option<PathBuf>,
+    /// The folder an archive's files are already in. Filled in only when a rule asks ([`Condition::Unpacked`]).
+    pub unpacked_to: Option<PathBuf>,
 }
 
 impl FileFact {
     pub fn new(path: impl Into<PathBuf>, size: u64, modified_ms: i64, created_ms: i64, kind: FileKind) -> Self {
         let path = path.into();
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        Self { path, name, size, modified_ms, created_ms, kind, hidden: false, link_target: None }
+        Self { path, name, size, modified_ms, created_ms, kind, hidden: false, link_target: None, online_only: false, copy_of: None, unpacked_to: None }
     }
 }
 
@@ -202,7 +212,7 @@ impl Condition {
             Condition::Name { text, .. } => text.trim().is_empty(),
             Condition::Extension { list } => list.iter().all(|e| clean_ext(e).is_empty()),
             Condition::Kind { kinds } => kinds.is_empty(),
-            Condition::Size { .. } | Condition::Age { .. } => false,
+            Condition::Size { .. } | Condition::Age { .. } | Condition::Copy | Condition::Unpacked => false,
         }
     }
 
@@ -247,6 +257,8 @@ impl Condition {
                     Cmp::Less => age < limit,
                 }
             }
+            Condition::Copy => f.copy_of.is_some(),
+            Condition::Unpacked => f.unpacked_to.is_some(),
         }
     }
 }
@@ -333,6 +345,12 @@ pub fn check_template(template: &str, path: bool) -> Result<(), RuleProblem> {
 }
 
 impl Rule {
+    /// Does an enabled rule of these have this condition? (What [`Condition::Copy`] and [`Condition::Unpacked`] need to know is
+    /// read from the disk only then.)
+    pub fn any_asks(rules: &[Rule], c: &Condition) -> bool {
+        rules.iter().any(|r| r.enabled && r.conditions.contains(c))
+    }
+
     /// All conditions (or any, see `join`); a rule without conditions matches every file.
     pub fn matches(&self, f: &FileFact, now_ms: i64) -> bool {
         if self.conditions.is_empty() {

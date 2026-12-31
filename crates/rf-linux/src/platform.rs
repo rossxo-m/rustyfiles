@@ -5292,7 +5292,7 @@ pub mod organize {
     pub const AUTO_CAP: usize = 500;
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum Why { Gone, NotAFile, Hidden, Partial, OutsideRoot, Link, InUse, TooYoung, NoRecycleBin, BinRefuses, Changed }
+    pub enum Why { Gone, NotAFile, Hidden, Partial, OutsideRoot, Link, InUse, TooYoung, NoRecycleBin, BinRefuses, Changed, OnlyOne }
     impl Why {
         pub fn text(self) -> &'static str { "" }
         pub fn retry_later(self) -> bool { false }
@@ -5359,6 +5359,7 @@ pub mod organize {
     }
     pub fn facts_for_names(_dir: &Path, _names: &[String], _classify: fn(&str) -> FileKind) -> Vec<FileFact> { Vec::new() }
     pub fn facts_for_paths(_paths: &[PathBuf], _classify: fn(&str) -> FileKind) -> Vec<FileFact> { Vec::new() }
+    pub fn find_copies(_facts: &mut [FileFact], _cancelled: &dyn Fn() -> bool) {}
     pub fn folder_problem(_root: &Path) -> Option<String> { None }
     pub fn exists(p: &Path) -> bool { p.exists() }
 }

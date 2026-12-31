@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use rf_core::organize::copies::copy_sources;
 use rf_core::organize::safety::{ProtectedPaths, is_inside, is_partial_download, norm};
 use rf_core::organize::{Dest, FileFact, FileKind, Step, numbered_name};
 use rf_core::{Entry, attrs};
@@ -57,6 +58,8 @@ pub enum Why {
     BinRefuses,
     /// Not the file that was planned any more (a different size or time since the plan).
     Changed,
+    /// It was there twice when it was planned, and what was to stay is gone ([`Step::kept`]).
+    OnlyOne,
 }
 
 impl Why {
@@ -73,6 +76,7 @@ impl Why {
             Why::NoRecycleBin => tx("Bu sürücüde Geri Dönüşüm Kutusu yok"),
             Why::BinRefuses => tx("Geri Dönüşüm Kutusu kapalı ya da bu dosya için fazla büyük"),
             Why::Changed => tx("Planlandıktan sonra değişti"),
+            Why::OnlyOne => tx("Öteki kopyası artık yok"),
         }
     }
 
@@ -501,6 +505,8 @@ pub fn run(steps: &[Step], opts: &RunOptions, recycler: &dyn Recycler, progress:
     let take = steps.len().min(opts.cap);
     rep.deferred_by_cap = steps.len() - take;
     let mut bin: Vec<&Step> = Vec::new();
+    // (asked before anything moves: a rule of the same run may put the original away as well)
+    let alone: Vec<bool> = steps[..take].iter().map(|st| !still_kept(st)).collect();
     for (i, st) in steps[..take].iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
             rep.cancelled = true;
@@ -508,6 +514,10 @@ pub fn run(steps: &[Step], opts: &RunOptions, recycler: &dyn Recycler, progress:
         }
         let name = st.source.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         progress(i, take, &name);
+        if alone[i] {
+            rep.skipped.push(Skip { path: st.source.clone(), why: Why::OnlyOne });
+            continue;
+        }
         if let Err(why) = inspect(st, opts) {
             rep.skipped.push(Skip { path: st.source.clone(), why });
             continue;
@@ -662,6 +672,7 @@ fn fact_of_entry(dir: &Path, e: &Entry, classify: fn(&str) -> FileKind) -> FileF
     let path = dir.join(&*e.name);
     let mut f = FileFact::new(path.clone(), e.size, e.modified_ms, e.created_ms, classify(&e.ext));
     f.hidden = e.is_hidden() || e.is_system();
+    f.online_only = e.is_cloud_placeholder();
     if &*e.ext == "lnk" {
         f.link_target = crate::shortcut::resolve(&path).ok().map(|i| i.target).filter(|t| !t.as_os_str().is_empty());
     }
@@ -725,6 +736,29 @@ pub fn facts_for_paths(paths: &[PathBuf], classify: fn(&str) -> FileKind) -> Vec
         out.extend(facts_for_names(dir, &[name.to_string_lossy().into_owned()], classify));
     }
     out
+}
+
+/// Fills in [`FileFact::copy_of`]: the files whose names say they are copies (`a (1).pdf`) are read next to the originals they
+/// name, and only the same bytes count. Files kept in the cloud only are left out, since reading one downloads it.
+pub fn find_copies(facts: &mut [FileFact], cancelled: &dyn Fn() -> bool) {
+    for f in facts.iter_mut().filter(|f| !f.hidden && !f.online_only && f.size > 0) {
+        if cancelled() {
+            return;
+        }
+        f.copy_of = copy_sources(&f.name).into_iter().map(|n| f.path.with_file_name(n)).find(|o| {
+            let on_disk = std::fs::symlink_metadata(verbatim(o)).is_ok_and(|m| {
+                use std::os::windows::fs::MetadataExt;
+                let away = attrs::OFFLINE | attrs::RECALL_ON_OPEN | attrs::RECALL_ON_DATA_ACCESS;
+                m.is_file() && m.len() == f.size && m.file_attributes() & away == 0
+            });
+            on_disk && matches!(rf_core::panecompare::same_content(&verbatim(&f.path), &verbatim(o), &mut |_| {}, cancelled), Ok(Some(true)))
+        });
+    }
+}
+
+/// Is what a step counts on ([`Step::kept`]) still there: the folder, or the original at the size it had?
+fn still_kept(st: &Step) -> bool {
+    st.kept.as_ref().is_none_or(|k| std::fs::metadata(verbatim(k)).is_ok_and(|m| m.is_dir() || m.len() == st.size))
 }
 
 /// Can the folder be opened to list its files? `None`: yes. Otherwise the reason, from the system
@@ -944,6 +978,7 @@ mod tests {
             subfolders: false,
             size: 0,
             modified_ms: 0,
+            kept: None,
         };
         let outside = Dir::new("skip-outside");
         let stray = outside.write("disarida.txt", "x");
@@ -1274,6 +1309,7 @@ mod tests {
             subfolders: true,
             size: 0,
             modified_ms: 0,
+            kept: None,
         };
         let steps = vec![step(&inner), step(&plain), step(&junction.join("z.txt"))];
         let rep = go(&steps, &RunOptions::manual(now()), &FakeBin::new(&d));
@@ -1490,5 +1526,69 @@ mod tests {
         let rep = go(&p.steps, &RunOptions::manual(now()), &FakeBin::new(&d));
         assert_eq!(rep.record.moves.len(), 2);
         assert_eq!(names(&d.0), ["c.bin", "hedef"]);
+    }
+
+    /// The rule that sends copies to the bin, planned over the folder as it is.
+    fn copies_plan(d: &Dir, extra: Vec<Rule>) -> Vec<Step> {
+        let mut rules = vec![rule(&d.0, "Copies", vec![Condition::Copy], Action::Recycle)];
+        rules.extend(extra);
+        let mut facts = scan(&d.0, false, classify, &ProtectedPaths::default(), &|| false);
+        find_copies(&mut facts, &|| false);
+        let protected = ProtectedPaths::default();
+        plan(&rules, &facts, &PlanContext::new(now(), classify, &exists, &protected)).steps
+    }
+
+    fn sources(steps: &[Step]) -> Vec<String> {
+        let mut v: Vec<String> = steps.iter().map(|s| s.source.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn only_byte_for_byte_copies_of_a_file_beside_them_are_found() {
+        let d = Dir::new("copies");
+        d.write("a.txt", "same");
+        d.write("a (1).txt", "same");
+        d.write("a (2).txt", "SAME"); // the same size, other bytes
+        d.write("b (1).txt", "no original here");
+        d.write("c - Copy.txt", "c");
+        d.write("c.txt", "c");
+        d.write("e.txt", "");
+        d.write("e (1).txt", ""); // empty files say nothing about each other
+        assert_eq!(sources(&copies_plan(&d, vec![])), ["a (1).txt", "c - Copy.txt"]);
+    }
+
+    #[test]
+    fn one_of_a_set_always_stays_when_the_original_is_gone() {
+        let d = Dir::new("copies-set");
+        for n in 1..=4 {
+            d.write(&format!("a ({n}).txt"), "same");
+        }
+        assert_eq!(sources(&copies_plan(&d, vec![])), ["a (2).txt", "a (3).txt", "a (4).txt"]);
+    }
+
+    #[test]
+    fn a_copy_stays_when_its_original_vanished_after_the_preview() {
+        let d = Dir::new("copies-late");
+        let original = d.write("a.txt", "same");
+        let copy = d.write("a (1).txt", "same");
+        let steps = copies_plan(&d, vec![]);
+        assert_eq!(steps.len(), 1);
+        std::fs::remove_file(&original).unwrap();
+        let rep = go(&steps, &RunOptions::manual(now()), &FakeBin::new(&d));
+        assert!(copy.exists() && rep.record.count() == 0);
+        assert_eq!(rep.skipped, [Skip { path: copy, why: Why::OnlyOne }]);
+    }
+
+    #[test]
+    fn a_copy_goes_although_its_original_is_moved_in_the_same_run() {
+        let d = Dir::new("copies-moved");
+        d.write("a.txt", "same");
+        let copy = d.write("a (1).txt", "same");
+        let steps = copies_plan(&d, vec![rule(&d.0, "Texts", vec![ext(&["txt"])], Action::MoveTo { folder: "Texts".into() })]);
+        assert_eq!(steps.len(), 2);
+        let rep = go(&steps, &RunOptions::manual(now()), &FakeBin::new(&d));
+        assert!(rep.skipped.is_empty() && rep.failed.is_empty(), "{rep:?}");
+        assert!(!copy.exists() && d.p(r"Texts\a.txt").exists());
     }
 }

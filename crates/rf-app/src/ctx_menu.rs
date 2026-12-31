@@ -1338,6 +1338,9 @@ impl FolderView {
             let d = dir.to_path_buf();
             v.push(Item::action(t!("Klasörü düzenle"), icon(L::WandSparkles), move |w, cx| crate::organizer::organize_folder(d.clone(), w, cx)));
         }
+        if !self.is_search() && crate::organizer::downloads_dir().is_some_and(|d| d == dir) {
+            v.push(Item::action(t!("İndirilenler'i temizle"), icon(L::Eraser), crate::organizer::clean_up_downloads));
+        }
         // Git (Files: initialize / clone from the folder background)
         if !self.is_search() && !shares && !crate::archive_view::is_browsable_path(dir) && mp.git_menu {
             let mut git_items = Vec::new();

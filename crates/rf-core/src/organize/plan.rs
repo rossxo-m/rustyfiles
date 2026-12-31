@@ -14,7 +14,8 @@ use std::path::{Component, Path, PathBuf};
 
 use chrono::{Datelike, FixedOffset, Local};
 
-use super::rule::{Action, FileFact, FileKind, Rule, RuleProblem, clean_value, ext_of, stem_of, trim_name};
+use super::copies::copy_sources;
+use super::rule::{Action, Condition, FileFact, FileKind, Rule, RuleProblem, clean_value, ext_of, stem_of, trim_name};
 use super::safety::{ProtectedPaths, Refusal, is_inside, is_partial_download, norm};
 use crate::rename;
 
@@ -50,6 +51,9 @@ pub struct Step {
     /// written to that name since).
     pub size: u64,
     pub modified_ms: i64,
+    /// Where the contents stay when this file goes to the Recycle Bin because they are there twice: the original of a copy, the
+    /// folder an archive was unpacked to. The runner leaves the file alone when that is gone.
+    pub kept: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -281,6 +285,18 @@ fn dest_root(rule: &Rule) -> Option<PathBuf> {
     }
 }
 
+/// [`Step::kept`]: what the rule's own conditions rest on.
+fn kept_by(rule: &Rule, f: &FileFact) -> Option<PathBuf> {
+    if rule.action != Action::Recycle {
+        return None;
+    }
+    rule.conditions.iter().find_map(|c| match c {
+        Condition::Copy => f.copy_of.clone(),
+        Condition::Unpacked => f.unpacked_to.clone(),
+        _ => None,
+    })
+}
+
 struct Usable {
     idx: usize,
     root: String,
@@ -350,6 +366,10 @@ pub fn plan(rules: &[Rule], facts: &[FileFact], ctx: &PlanContext) -> Plan {
         result.path = dest.clone();
         result.name = dest.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         result.kind = (ctx.classify)(&ext_of(&result.name).to_lowercase());
+        // (both are about what lies beside the file: gone in another folder, and a copy with a name of its own is none any more)
+        let stays = f.path.parent().map(norm).unwrap_or_default() == dest_dir;
+        result.copy_of = result.copy_of.filter(|_| stays && !copy_sources(&result.name).is_empty());
+        result.unpacked_to = result.unpacked_to.filter(|_| stays);
         let again = usable.iter().filter(|x| x.root == root).any(|x| {
             let xr = &rules[x.idx];
             (xr.subfolders || dest_dir == root) && xr.matches(&result, ctx.now_ms)
@@ -371,7 +391,7 @@ pub fn plan(rules: &[Rule], facts: &[FileFact], ctx: &PlanContext) -> Plan {
             continue;
         }
         let (rule, f) = (&rules[c.rule], &facts[c.fact]);
-        let step = |dest: Dest| Step { source: f.path.clone(), dest, rule_id: rule.id, rule_name: rule.name.clone(), root: rule.folder.clone(), subfolders: rule.subfolders, size: f.size, modified_ms: f.modified_ms };
+        let step = |dest: Dest| Step { source: f.path.clone(), dest, rule_id: rule.id, rule_name: rule.name.clone(), root: rule.folder.clone(), subfolders: rule.subfolders, size: f.size, modified_ms: f.modified_ms, kept: kept_by(rule, f) };
         let skip = |reason: SkipReason| Skipped { source: f.path.clone(), rule_id: rule.id, rule_name: rule.name.clone(), reason };
         let dest = match c.dest {
             Ok(d) => d,
@@ -426,7 +446,7 @@ pub fn plan(rules: &[Rule], facts: &[FileFact], ctx: &PlanContext) -> Plan {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::organize::rule::{Cmp, Condition, DAY_MS, Join, NameOp};
+    use crate::organize::rule::{Cmp, DAY_MS, Join, NameOp};
 
     const DL: &str = r"C:\Users\Ali\Downloads";
     const PICS: &str = r"C:\Users\Ali\Pictures";
@@ -495,6 +515,28 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn a_recycled_copy_says_which_file_stays() {
+        let mut f = file(DL, "a (1).jpg");
+        f.copy_of = Some(Path::new(DL).join("a.jpg"));
+        let p = run(&[rule(1, "Copies", vec![Condition::Copy], Action::Recycle)], &[f.clone(), file(DL, "a.jpg")], &[]);
+        assert_eq!(p.steps.len(), 1, "the original has nothing to go by");
+        assert_eq!(p.steps[0].kept, f.copy_of);
+        // the rule went by something else: nothing is promised
+        let p = run(&[rule(1, "Pictures", vec![ext(&["jpg"])], Action::Recycle)], &[f], &[]);
+        assert_eq!(p.steps[0].kept, None);
+    }
+
+    #[test]
+    fn a_copy_that_gets_another_name_is_not_caught_again() {
+        let mut f = file(DL, "a (1).jpg");
+        f.copy_of = Some(Path::new(DL).join("a.jpg"));
+        let renamed = run(&[rule(1, "Mark", vec![Condition::Copy], Action::Rename { template: "copy of {year}.{ext}".into() })], &[f.clone()], &[]);
+        assert!(renamed.loops.is_empty(), "{:?}", renamed.loops);
+        let still_a_copy = run(&[rule(1, "Mark", vec![Condition::Copy], Action::Rename { template: "x {name}.{ext}".into() })], &[f], &[]);
+        assert_eq!(still_a_copy.loops.len(), 1);
     }
 
     fn to_pics() -> Action {

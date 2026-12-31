@@ -31,10 +31,12 @@ enum Field {
     Size,
     Modified,
     Created,
+    Copy,
+    Unpacked,
 }
 
 impl Field {
-    const ALL: [Field; 6] = [Field::Name, Field::Extension, Field::Kind, Field::Size, Field::Modified, Field::Created];
+    const ALL: [Field; 8] = [Field::Name, Field::Extension, Field::Kind, Field::Size, Field::Modified, Field::Created, Field::Copy, Field::Unpacked];
 
     fn label(self) -> &'static str {
         match self {
@@ -44,6 +46,8 @@ impl Field {
             Field::Size => t!("Boyut"),
             Field::Modified => t!("Değiştirme tarihi"),
             Field::Created => t!("Oluşturma tarihi"),
+            Field::Copy => t!("Kopya"),
+            Field::Unpacked => t!("Çıkarılmış arşiv"),
         }
     }
 }
@@ -56,7 +60,7 @@ fn value_hint(field: Field) -> &'static str {
         Field::Extension => t!("jpg, png"),
         Field::Size => "5",
         Field::Modified | Field::Created => "30",
-        Field::Kind => "",
+        Field::Kind | Field::Copy | Field::Unpacked => "",
     }
 }
 
@@ -263,6 +267,8 @@ impl EditorView {
                 r.text.update(cx, |s, cx| s.set_value(days.to_string(), window, cx));
                 r
             }
+            Condition::Copy => Self::blank_row(Field::Copy, window, cx),
+            Condition::Unpacked => Self::blank_row(Field::Unpacked, window, cx),
         }
     }
 
@@ -272,6 +278,8 @@ impl EditorView {
             Field::Name => Condition::Name { op: row.name_op, text },
             Field::Extension => Condition::Extension { list: parse_ext_list(&text) },
             Field::Kind => Condition::Kind { kinds: row.kinds.clone() },
+            Field::Copy => Condition::Copy,
+            Field::Unpacked => Condition::Unpacked,
             Field::Size => {
                 let n = parse_number(&text).ok_or_else(|| t!("Boyut için bir sayı yazın").to_string())?;
                 Condition::Size { cmp: row.cmp, bytes: (n * row.unit.bytes() as f64).round() as u64 }
@@ -643,6 +651,7 @@ impl Render for EditorView {
                     })
                 }
                 Field::Extension | Field::Kind => div().min_w(px(180.)).text_sm().text_color(p.text_secondary).child(t!("şunlardan biri")).into_any_element(),
+                Field::Copy | Field::Unpacked => div().into_any_element(),
             };
             let value: AnyElement = match field {
                 Field::Kind => {
@@ -700,6 +709,11 @@ impl Render for EditorView {
                     .child(div().text_sm().text_color(p.text_secondary).child(t!("günden")))
                     .into_any_element(),
                 Field::Name | Field::Extension => div().flex_1().min_w_0().child(input_box(&row.text, &p)).into_any_element(),
+                // (nothing to fill in: the field says it all)
+                Field::Copy | Field::Unpacked => {
+                    let what = if field == Field::Copy { t!("yanındaki asıl dosyayla baytı baytına aynı") } else { t!("içindeki her dosya zaten yanında") };
+                    div().flex_1().min_w_0().text_sm().text_color(p.text_secondary).child(what).into_any_element()
+                }
             };
             let is_age = matches!(field, Field::Modified | Field::Created);
             // (Turkish puts the number first: "30 günden daha eski")
@@ -955,7 +969,7 @@ mod tests {
             let hint = value_hint(f);
             match f {
                 Field::Size | Field::Modified | Field::Created => assert!(hint.parse::<u32>().is_ok(), "{hint:?}"),
-                Field::Kind => assert!(hint.is_empty()),
+                Field::Kind | Field::Copy | Field::Unpacked => assert!(hint.is_empty()),
                 Field::Name | Field::Extension => assert!(!hint.is_empty() && hint.parse::<u32>().is_err(), "{hint:?}"),
             }
         }

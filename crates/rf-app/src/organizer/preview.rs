@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use rf_ui::{Icon, IconName as L, tokens::icon};
 use gpui::*;
 use rf_core::organize::summary::show_path;
-use rf_core::organize::{Dest, Plan, Rule};
+use rf_core::organize::{Dest, Plan, Rule, Step};
 use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 
 use super::{RunSpec, Source};
@@ -89,6 +89,14 @@ impl PreviewView {
         }
     }
 
+    /// All files of one rule at once (the buttons over the list).
+    fn set_rule(&mut self, rule: &str, on: bool, cx: &mut Context<Self>) {
+        if let State::Ready { plan, checked, .. } = &mut self.state {
+            plan.steps.iter().zip(checked).filter(|(s, _)| s.rule_name == rule).for_each(|(_, c)| *c = on);
+            cx.notify();
+        }
+    }
+
     fn apply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let State::Ready { plan, checked, .. } = &self.state else { return };
         let steps: Vec<_> = plan.steps.iter().zip(checked).filter(|(_, on)| **on).map(|(s, _)| s.clone()).collect();
@@ -158,6 +166,20 @@ fn button(id: &'static str, label: &'static str, primary: bool, enabled: bool, p
         .when(enabled && !primary, |d| d.cursor_pointer().hover(|s| s.bg(p.dialog_button_hover())).active(|s| s.bg(p.dialog_button_pressed())))
         .when(!enabled, |d| d.opacity(0.45))
         .child(label)
+}
+
+/// The rules that have files in the plan, in the order of their first file: name, files, how many of them are ticked.
+fn by_rule(steps: &[Step], checked: &[bool]) -> Vec<(String, usize, usize)> {
+    let mut out: Vec<(String, usize, usize)> = Vec::new();
+    for (s, on) in steps.iter().zip(checked) {
+        let i = out.iter().position(|(n, ..)| *n == s.rule_name).unwrap_or_else(|| {
+            out.push((s.rule_name.clone(), 0, 0));
+            out.len() - 1
+        });
+        out[i].1 += 1;
+        out[i].2 += usize::from(*on);
+    }
+    out
 }
 
 /// The notes under the list: rules that could not work, files that were skipped (grouped by reason,
@@ -257,7 +279,8 @@ impl Render for PreviewView {
                 }
                 v_flex().flex_1().items_center().justify_center().gap_1().text_sm().text_color(p.text_secondary).children(lines.into_iter().map(|l| div().child(l))).into_any_element()
             }
-            State::Ready { plan, .. } => {
+            State::Ready { plan, checked, .. } => {
+                let rules = by_rule(&plan.steps, checked);
                 let head = h_flex()
                     .px_4()
                     .py_1()
@@ -271,7 +294,29 @@ impl Render for PreviewView {
                     .child(div().w(px(14.)))
                     .child(div().flex_1().child(t!("Hedef")))
                     .child(div().w(px(120.)).child(t!("Kural")));
-                let _ = plan;
+                let chips = (rules.len() > 1).then(|| {
+                    h_flex().flex_wrap().px_4().py_2().gap_1p5().border_b_1().border_color(p.divider).children(rules.into_iter().enumerate().map(|(i, (name, files, ticked))| {
+                        let on = ticked == files;
+                        let label = if on || ticked == 0 { format!("{name} · {files}") } else { format!("{name} · {ticked}/{files}") };
+                        h_flex()
+                            .id(("pv-chip", i))
+                            .px_2()
+                            .py_1()
+                            .gap_1p5()
+                            .items_center()
+                            .rounded(theme::RADIUS_SM)
+                            .border_1()
+                            .border_color(if ticked > 0 { p.accent } else { p.border })
+                            .text_xs()
+                            .cursor_pointer()
+                            .tab_index(0)
+                            .hover(|s| s.bg(p.hover))
+                            .when(ticked == 0, |d| d.opacity(0.6))
+                            .when(on, |d| d.child(Icon::new(L::Check).size(icon::XS).text_color(p.accent)))
+                            .child(label)
+                            .on_click(cx.listener(move |this, _, _, cx| this.set_rule(&name, !on, cx)))
+                    }))
+                });
                 let list = uniform_list(
                     "pv-rows",
                     total,
@@ -291,7 +336,11 @@ impl Render for PreviewView {
                                         d.parent().map(|d| show_path(d, home.as_deref())).unwrap_or_default(),
                                         false,
                                     ),
-                                    Dest::Recycle => (t!("Geri Dönüşüm Kutusu").to_string(), String::new(), true),
+                                    Dest::Recycle => (
+                                        t!("Geri Dönüşüm Kutusu").to_string(),
+                                        step.kept.as_deref().map(|k| t!("Kalan: {x}").replace("{x}", &show_path(k, home.as_deref()))).unwrap_or_default(),
+                                        true,
+                                    ),
                                 };
                                 // (the full destination is in the tooltip: a long name is cut at the end, and
                                 // the number a clash adds, " (2)", sits there)
@@ -348,7 +397,7 @@ impl Render for PreviewView {
                 .track_scroll(&self.scroll)
                 .flex_1()
                 .p_1p5();
-                v_flex().flex_1().min_h_0().child(head).child(list).into_any_element()
+                v_flex().flex_1().min_h_0().children(chips).child(head).child(list).into_any_element()
             }
         };
 
@@ -433,5 +482,18 @@ impl Render for PreviewView {
                     .child(footer)
                     .with_animation("organizer-preview-in", Animation::new(std::time::Duration::from_millis(160)).with_easing(ease_out_quint()), |el, t| el.opacity(t).mt(px(10. * (1. - t)))),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Dest, Step, by_rule};
+
+    #[test]
+    fn the_buttons_over_the_list_count_the_files_of_each_rule() {
+        let step = |rule: &str| Step { source: "a".into(), dest: Dest::Recycle, rule_id: 0, rule_name: rule.into(), root: "r".into(), subfolders: false, size: 0, modified_ms: 0, kept: None };
+        let steps = [step("Copies"), step("By kind"), step("Copies")];
+        assert_eq!(by_rule(&steps, &[true, false, false]), [("Copies".to_string(), 2, 1), ("By kind".to_string(), 1, 0)]);
+        assert!(by_rule(&[], &[]).is_empty());
     }
 }

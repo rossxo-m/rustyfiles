@@ -6,6 +6,7 @@
 //! * `mod.rs`: the rules as a global, saving, running a plan as a Status Center job, undo;
 //! * `auto.rs`: the folder watchers of the rules that run by themselves (nothing exists
 //!   while no rule is automatic or the master switch is off);
+//! * `unpacked.rs`: which archives have their files beside them already;
 //! * `page.rs`: the Settings page; `editor.rs`: the rule editor; `preview.rs`: the preview of
 //!   a run ("Uygula" / "Vazgeç").
 
@@ -17,7 +18,7 @@ use std::sync::{Arc, Mutex};
 use gpui::*;
 use rf_core::organize::safety::norm;
 use rf_core::organize::store::{LoadOutcome, RulesFile};
-use rf_core::organize::{FileFact, FileKind, Plan, PlanContext, ProtectedPaths, Rule, Step};
+use rf_core::organize::{Condition, FileFact, FileKind, Plan, PlanContext, ProtectedPaths, Rule, Step};
 
 use crate::t;
 
@@ -25,6 +26,7 @@ mod auto;
 mod editor;
 pub mod page;
 mod preview;
+mod unpacked;
 
 pub use rf_win::organize::Record;
 
@@ -306,6 +308,12 @@ pub fn make_plan(rules: &[Rule], source: &Source, skip: &std::collections::HashS
     if !skip.is_empty() {
         facts.retain(|f| !skip.contains(&norm(&f.path)));
     }
+    if Rule::any_asks(&rules, &Condition::Copy) {
+        rf_win::organize::find_copies(&mut facts, cancelled);
+    }
+    if Rule::any_asks(&rules, &Condition::Unpacked) {
+        unpacked::find(&mut facts, cancelled);
+    }
     let mut plan = plan_facts(&rules, &facts, protected);
     plan.unusable.extend(resolved);
     plan
@@ -323,14 +331,23 @@ pub fn blank_rule(folder: PathBuf) -> Rule {
     Rule { folder, action: rf_core::organize::Action::MoveTo { folder: PathBuf::new() }, ..Rule::default() }
 }
 
+pub fn downloads_dir() -> Option<PathBuf> {
+    dirs::download_dir().or_else(|| home().map(|h| h.join("Downloads")))
+}
+
+/// The ready-made clean-up of the Downloads folder as rules (not in the list until the user adds them).
+pub fn downloads_rules() -> Vec<Rule> {
+    downloads_dir().map(|d| rf_core::organize::cleanup::downloads_rules(&d, &tr)).unwrap_or_default()
+}
+
 /// The example the empty page offers: images of Downloads go to Pictures\{year}\{month}. It is only
 /// a starting point for the editor; nothing is created until the user saves it.
 pub fn starter_rule() -> Rule {
-    use rf_core::organize::{Action, Condition};
+    use rf_core::organize::Action;
     let pictures = dirs::picture_dir().or_else(|| home().map(|h| h.join("Pictures"))).unwrap_or_default();
     Rule {
         name: t!("İndirilenler: resimler Resimler klasörüne").to_string(),
-        folder: dirs::download_dir().or_else(|| home().map(|h| h.join("Downloads"))).unwrap_or_default(),
+        folder: downloads_dir().unwrap_or_default(),
         conditions: vec![Condition::Kind { kinds: vec![FileKind::Image] }],
         action: Action::MoveToTemplate { template: pictures.join(r"{year}\{month}").to_string_lossy().into_owned() },
         ..Rule::default()
@@ -434,6 +451,31 @@ pub fn organize_folder(dir: PathBuf, window: &mut Window, cx: &mut App) {
     let subfolders = rules.iter().any(|r| r.subfolders);
     let title = rf_core::history::display_name(&dir);
     open_preview(title, rules, Source::Scan { root: dir, subfolders }, window, cx);
+}
+
+/// "İndirilenler'i temizle": what the ready-made clean-up would do, in the same preview. The user's own rules of the folder come
+/// first, so a file they already have a place for goes there.
+pub fn clean_up_downloads(window: &mut Window, cx: &mut App) {
+    ensure(cx);
+    let Some(dir) = downloads_dir() else { return };
+    let mut rules = rules_of_folder(&cx.global::<Organizer>().file, &dir);
+    // (added to the list before: those are the ones to go by, with what the user has made of them)
+    let ready: Vec<Rule> = downloads_rules().into_iter().filter(|r| !rules.iter().any(|own| own.name == r.name)).collect();
+    rules.extend(ready);
+    let subfolders = rules.iter().any(|r| r.subfolders);
+    open_preview(rf_core::history::display_name(&dir), rules, Source::Scan { root: dir, subfolders }, window, cx);
+}
+
+/// Puts the ready-made clean-up into the user's own rules, after those that are there, to be changed like any other. Rules of the
+/// same name stay as they are.
+pub fn add_downloads_rules(cx: &mut App) {
+    update(cx, |f| {
+        for r in downloads_rules() {
+            if !f.rules.iter().any(|own| own.name == r.name && norm(&own.folder) == norm(&r.folder)) {
+                f.add(r);
+            }
+        }
+    });
 }
 
 /// "Şimdi çalıştır" of one rule (even a switched-off one: the click is the user's word).
