@@ -1,0 +1,63 @@
+# Only in this fork: tests every push to its branches and keeps a Windows build to try. Not for upstream, whose CI runs on pull
+# requests.
+name: Fork
+
+on:
+  push:
+    branches: [better-files, "better-files-*"]
+  workflow_dispatch:
+
+concurrency:
+  group: fork-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  # The pure parts, first and alone: a mistake there is known in two minutes.
+  core:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: fork-core
+      - run: cargo test --locked -p rf-core --lib
+      - run: cargo test --locked -p rf-linux
+
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: fork-test
+          cache-on-failure: true
+      - run: cargo test --locked --workspace --no-fail-fast
+
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: fork-build
+          cache-on-failure: true
+      - run: cargo build --locked --profile fast -p rf-app -p rf-dialog -p rf-shellguard -p rf-elevate -p rf-launcher
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rustyfiles-fork
+          retention-days: 14
+          if-no-files-found: error
+          path: |
+            target/fast/rustyfiles.exe
+            target/fast/directlook.exe
+            target/fast/rustyfiles-shellguard.exe
+            target/fast/rustyfiles-elevated.exe
+            target/fast/rustyfiles-launcher.exe
+            target/fast/rustyfiles_dialog.dll
+            LICENSE
