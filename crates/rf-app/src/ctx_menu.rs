@@ -397,15 +397,20 @@ impl FolderView {
         // shell call, and neither may run on the UI executor this coroutine runs on.
         let ow_first = if background { None } else { items.first().cloned() };
         let ow_only = ow_ext.as_deref().is_some_and(|e| rf_core::openrules::only_these(&rf_win::openrules::rules(), e.trim_start_matches('.')));
-        let ow_alone = items.len() == 1;
+        let (ow_alone, ow_mixed) = (items.len() == 1, items.len() > 1 && ow_ext.is_none());
         let others_ext = ow_ext.clone();
         cx.spawn(async move |_, cx| {
             let (apps, own, more, others) = cx
                 .background_spawn(async move {
                     // (before the wait: Windows' list is being read meanwhile)
                     let mut more = ow_first.as_deref().map(rf_win::suggest::for_file).unwrap_or_default();
+                    // (they are the first file's: with several, only what goes for all of one type is offered)
                     if !ow_alone {
                         more.name = None;
+                        more.versions.iter_mut().for_each(|v| v.made_with = false);
+                    }
+                    if ow_mixed {
+                        more = Default::default();
                     }
                     let mut apps = rx_ow.await.unwrap_or_default();
                     let own: Vec<OwnProgram> = ow_first
@@ -1093,8 +1098,10 @@ impl FolderView {
             v.push(extract_members_item(items, &archive, cx));
         } else if mp.compress
             && !in_archive
+            // (told by the rows: asking the disk here holds the window while a share wakes up)
+            && !folders
             && !items.is_empty()
-            && items.iter().all(|p| rf_win::unzip::only_elsewhere(p) && p.is_file())
+            && items.iter().all(|p| rf_win::unzip::only_elsewhere(p))
             && let Some(row) = extract_elsewhere_item(items)
         {
             v.push(row);

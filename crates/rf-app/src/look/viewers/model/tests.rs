@@ -157,3 +157,11 @@ fn model_tile_is_the_model_without_its_empty_border() {
     assert!(super::tile(&path,64).is_none());
     std::fs::remove_file(&path).unwrap();
 }
+
+#[cfg(windows)]
+#[test]
+fn model_pane_and_thumbnails_agree_on_the_types() {
+    for ext in super::EXTENSIONS {
+        assert_eq!(super::WITH_THUMBNAIL.contains(&ext), rf_win::thumbs::is_model(Path::new(&format!("a.{ext}"))), "{ext}");
+    }
+}

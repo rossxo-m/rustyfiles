@@ -17,6 +17,8 @@ pub struct Unzipper {
     pub exe: PathBuf,
     /// Those of [`MORE`] it reads.
     more: &'static [&'static str],
+    /// Its program that extracts with a small window of its own: how far it is, a password it needs, what went wrong. 7-Zip's alone.
+    extractor: Option<PathBuf>,
 }
 
 const PROGRAMS: &[(&str, &str, &[&str])] = &[
@@ -26,7 +28,8 @@ const PROGRAMS: &[(&str, &str, &[&str])] = &[
     ("PeaZip", "peazip.exe", MORE),
 ];
 
-/// The ones on this computer. Looked for once: a program installed later is there after a restart, as WinRAR is for making a RAR.
+/// The ones on this computer. Looked for once, by a thread at the start so that no menu waits for the disk. A program installed later is
+/// there after a restart, as WinRAR is for making a RAR.
 pub fn installed() -> &'static [Unzipper] {
     static FOUND: OnceLock<Vec<Unzipper>> = OnceLock::new();
     FOUND.get_or_init(|| {
@@ -42,7 +45,8 @@ fn find(folders: &[PathBuf], registered: impl Fn(&str) -> Option<PathBuf>) -> Ve
         .iter()
         .filter_map(|&(name, exe, more)| {
             let exe = registered(exe).filter(|p| p.is_file()).or_else(|| usual(name, exe))?;
-            Some(Unzipper { name, exe, more })
+            let extractor = (name == "7-Zip").then(|| exe.with_file_name("7zG.exe")).filter(|p| p.is_file());
+            Some(Unzipper { name, exe, more, extractor })
         })
         .collect()
 }
@@ -63,9 +67,8 @@ impl Unzipper {
     }
 }
 
-/// 7-Zip's program that extracts with a small window of its own: how far it is, a password it needs, what went wrong.
-fn extractor() -> Option<PathBuf> {
-    installed().iter().find(|u| u.name == "7-Zip").map(|u| u.exe.with_file_name("7zG.exe")).filter(|p| p.is_file())
+fn extractor() -> Option<&'static Path> {
+    installed().iter().find_map(|u| u.extractor.as_deref())
 }
 
 pub fn can_extract() -> bool {
@@ -78,7 +81,7 @@ pub fn extract(archives: &[PathBuf]) -> anyhow::Result<()> {
     for archive in archives {
         let stem = archive.file_stem().unwrap_or_default().to_string_lossy().into_owned();
         let to = crate::fileops::unique_name(archive.parent().unwrap_or(Path::new("")), &stem, "");
-        let status = extraction(&program, archive, &to).status()?;
+        let status = extraction(program, archive, &to).status()?;
         // (7-Zip has said itself what was wrong; 255 is its "cancelled": the user does not want the ones after it either)
         match status.code() {
             Some(255) => break,
@@ -135,7 +138,7 @@ mod tests {
     fn a_program_is_offered_for_the_types_it_reads() {
         let of = |name: &'static str| {
             let &(name, exe, more) = PROGRAMS.iter().find(|p| p.0 == name).unwrap();
-            Unzipper { name, exe: exe.into(), more }
+            Unzipper { name, exe: exe.into(), more, extractor: None }
         };
         assert!(of("WinRAR").reads(Path::new("a.zip")) && of("WinRAR").reads(Path::new("a.CAB")));
         assert!(!of("WinRAR").reads(Path::new("a.dmg")) && of("7-Zip").reads(Path::new("a.dmg")));

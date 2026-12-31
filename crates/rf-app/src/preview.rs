@@ -2452,7 +2452,7 @@ fn shown_by_nothing_else(path: &Path, e: &Entry) -> bool {
         && (icons::category(e) != Category::Audio || &*e.ext == "mid")
         && !rf_win::design::is_design_ext(&e.ext)
         && !crate::archive_view::is_browsable(path)
-        && !crate::look::viewers::model::EXTENSIONS.contains(&&*e.ext)
+        && !crate::look::viewers::model::WITH_THUMBNAIL.contains(&&*e.ext)
 }
 
 /// What is in a file of a type with no preview of its own: a document or a music file as `rf_win::docs` reads it, a text whatever its name
@@ -4199,7 +4199,7 @@ mod inside_tests {
     #[test]
     fn only_a_file_without_a_preview_is_looked_into() {
         let looked = |name: &str| shown_by_nothing_else(std::path::Path::new(name), &entry(name));
-        for name in ["song.flp", "lead.fxp", "beat.mid", "book.epub", "data.xyz", "no-extension", "pad.serumpreset"] {
+        for name in ["song.flp", "lead.fxp", "beat.mid", "book.epub", "data.xyz", "no-extension", "pad.serumpreset", "scene.abc"] {
             assert!(looked(name), "{name}");
         }
         for name in ["a.png", "a.mp4", "a.mp3", "a.pdf", "a.exe", "a.zip", "a.txt", "a.rs", "a.docx", "a.glb"] {

@@ -39,6 +39,9 @@ fn thumbnail(data: &[u8]) -> Option<Bgra> {
 /// The types read here.
 pub const EXTENSIONS: [&str; 10] = ["obj", "ply", "stl", "fbx", "gltf", "glb", "usd", "usda", "abc", "blend"];
 
+/// Those of them that have a thumbnail, which the preview pane shows as well (`rf_win::thumbs::is_model`).
+pub const WITH_THUMBNAIL: [&str; 7] = ["obj", "stl", "ply", "glb", "gltf", "fbx", "blend"];
+
 enum Asset { Geometry(Mesh), Picture(Bgra) }
 
 fn read(path: &Path, ext: &str) -> anyhow::Result<Asset> {

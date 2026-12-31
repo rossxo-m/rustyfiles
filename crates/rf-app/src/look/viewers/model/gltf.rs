@@ -80,6 +80,9 @@ pub fn read(path: &Path, data: &[u8], mesh: &mut Mesh) -> Result<()> {
             let name = plain(uri);
             ensure!(!name.contains(['/', '\\', ':', '\0']) && name.to_ascii_lowercase().ends_with(".bin"));
             let side = path.with_file_name(name);
+            // (a thumbnail must not make OneDrive download a file nobody opened)
+            #[cfg(windows)]
+            ensure!(!rf_win::thumbs::is_online_only_path(&side), "only online");
             let meta = side.symlink_metadata()?;
             ensure!(meta.is_file() && meta.len() <= 128 << 20);
             use std::io::Read;

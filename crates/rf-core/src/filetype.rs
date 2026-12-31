@@ -98,13 +98,15 @@ pub fn ext_of(head: &[u8]) -> Option<&'static str> {
         return Some(if has(b"webm") { "webm" } else { "mkv" });
     }
     if head.starts_with(b"PK\x03\x04") {
-        // what is in the ZIP says which of the many types that are one it is; its first names are enough
+        // What is in the ZIP says which of the many types that are one it is; its first names are enough. Each stands 30 bytes after the
+        // mark of its file, and is looked at from its start: `password/` is not Word's `word/`.
+        let holds = |name: &[u8]| head.windows(4).enumerate().any(|(i, w)| w == b"PK\x03\x04" && head.get(i + 30..).is_some_and(|n| n.starts_with(name)));
         return Some(match () {
-            _ if has(b"mimetypeapplication/epub+zip") => "epub",
-            _ if has(b"word/") => "docx",
-            _ if has(b"xl/") => "xlsx",
-            _ if has(b"ppt/") => "pptx",
-            _ if has(b"META-INF/MANIFEST.MF") => "jar",
+            _ if holds(b"mimetypeapplication/epub+zip") => "epub",
+            _ if holds(b"word/") => "docx",
+            _ if holds(b"xl/") => "xlsx",
+            _ if holds(b"ppt/") => "pptx",
+            _ if holds(b"META-INF/MANIFEST.MF") => "jar",
             _ => "zip",
         });
     }
@@ -140,6 +142,10 @@ pub fn true_ext(ext: &str, head: &[u8]) -> Option<&'static str> {
         return Some(real);
     }
     let ext = ext.to_ascii_lowercase();
+    // (some programs put an MP3's title block in front of a FLAC as well)
+    if ext == "flac" && head.starts_with(b"ID3") {
+        return None;
+    }
     let named = FAMILIES.iter().find(|f| f.contains(&&*ext))?;
     (!named.contains(&real)).then_some(real)
 }
@@ -183,6 +189,11 @@ mod tests {
 
     const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
 
+    /// The start of a ZIP with files of these names.
+    fn zip(names: &[&str]) -> Vec<u8> {
+        names.iter().flat_map(|n| [&b"PK\x03\x04"[..], &[0; 26], n.as_bytes()].concat()).collect()
+    }
+
     #[test]
     fn a_file_is_known_by_its_first_bytes() {
         let riff = |form: &[u8]| [&b"RIFF\x24\0\0\0"[..], form].concat();
@@ -192,8 +203,9 @@ mod tests {
         assert_eq!(ext_of(&riff(b"ACON")), None);
         assert_eq!(ext_of(b"\0\0\0\x20ftypheic"), Some("heic"));
         assert_eq!(ext_of(b"\0\0\0\x20ftypisom"), Some("mp4"));
-        assert_eq!(ext_of(b"PK\x03\x04....word/document.xml"), Some("docx"));
-        assert_eq!(ext_of(b"PK\x03\x04....notes.txt"), Some("zip"));
+        assert_eq!(ext_of(&zip(&["[Content_Types].xml", "word/document.xml"])), Some("docx"));
+        assert_eq!(ext_of(&zip(&["mimetypeapplication/epub+zip"])), Some("epub"));
+        assert_eq!(ext_of(&zip(&["notes.txt", "password/list.txt", "my xl/a"])), Some("zip"));
         let mut tar = vec![0u8; 300];
         tar[257..262].copy_from_slice(b"ustar");
         assert_eq!(ext_of(&tar), Some("tar"));
@@ -218,8 +230,9 @@ mod tests {
         assert_eq!(true_ext("JPG", PNG), Some("png"));
         assert_eq!(true_ext("png", PNG), None);
         assert_eq!(true_ext("jpeg", b"\xff\xd8\xff\xe0"), None, "another spelling");
-        assert_eq!(true_ext("zip", b"PK\x03\x04....word/document.xml"), None, "a document is a ZIP");
-        assert_eq!(true_ext("sketch", b"PK\x03\x04...."), None, "a type of its own that is a ZIP inside");
+        assert_eq!(true_ext("zip", &zip(&["word/document.xml"])), None, "a document is a ZIP");
+        assert_eq!(true_ext("sketch", &zip(&["a"])), None, "a type of its own that is a ZIP inside");
+        assert_eq!(true_ext("flac", b"ID3\x03\0"), None, "a FLAC with an MP3's title block");
         assert_eq!(true_ext("jpg", b"plain words"), None, "the bytes say nothing");
     }
 
@@ -227,7 +240,7 @@ mod tests {
     fn a_program_is_never_offered_because_of_its_bytes() {
         for name in ["", "jpg", "pdf"] {
             assert_eq!(true_ext(name, b"MZ\x90\0\x03"), None);
-            assert_eq!(true_ext(name, b"PK\x03\x04....META-INF/MANIFEST.MF"), None);
+            assert_eq!(true_ext(name, &zip(&["META-INF/MANIFEST.MF"])), None);
         }
     }
 

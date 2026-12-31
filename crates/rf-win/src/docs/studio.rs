@@ -5,7 +5,7 @@
 //! WHY: a folder of presets or projects showed nothing but names. What tells them apart (the tempo, the plugins a project needs, who
 //! made a preset and for what) is in the first part of the file, or in a few named places of it.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
@@ -57,6 +57,11 @@ pub(super) fn format_of(ext: &str, head: &[u8]) -> Option<Format> {
 const READ_MAX: u64 = 64 << 20;
 /// The most lines of a list.
 const LIST_MAX: usize = 300;
+/// The most different names kept of a list, and the most tracks. No real project comes near it; a damaged or made-up file can have
+/// millions, and would take gigabytes for a list of which [`LIST_MAX`] lines are shown.
+const NAMES_MAX: usize = 5000;
+/// The most values of a preset that is JSON or MessagePack: each takes up to 340 bytes of memory, and can be a single byte in the file.
+const VALUES_MAX: usize = 500_000;
 /// The most letters of a line of the table (a comment can be a page long).
 const FACT_MAX: usize = 600;
 
@@ -76,9 +81,9 @@ pub(super) fn read(path: &Path, format: Format, tr: Tr) -> Result<String> {
             let b = all()?;
             let len = u64::from_le_bytes(b.get(9..17).and_then(|l| l.try_into().ok()).context("Serum")?);
             let end = 17usize.checked_add(usize::try_from(len)?).context("Serum")?;
-            json(&serde_json::from_slice(b.get(17..end).context("Serum")?)?, &mut s);
+            json(&tree(b.get(17..end).context("Serum")?)?, &mut s);
         }
-        Format::Json => json(&serde_json::from_slice(&all()?)?, &mut s),
+        Format::Json => json(&tree(&all()?)?, &mut s),
     }
     Ok(s.finish())
 }
@@ -175,20 +180,31 @@ fn bpm(v: f64) -> String {
     if v > 0.0 { format!("{v} BPM") } else { String::new() }
 }
 
-/// Names in the order they first came, each with how often: "Serum ×3".
+/// Names in the order they first came, each once, with how often it came.
 #[derive(Default)]
-struct Counted(Vec<(String, usize)>);
+struct Names {
+    all: Vec<(String, usize)>,
+    /// Where each is in `all`.
+    at: HashMap<String, usize>,
+}
 
-impl Counted {
+impl Names {
     fn add(&mut self, name: String) {
-        match self.0.iter_mut().find(|(n, _)| *n == name) {
-            Some((_, n)) => *n += 1,
-            None => self.0.push((name, 1)),
+        if let Some(&i) = self.at.get(&name) {
+            self.all[i].1 += 1;
+        } else if !name.is_empty() && self.all.len() < NAMES_MAX {
+            self.at.insert(name.clone(), self.all.len());
+            self.all.push((name, 1));
         }
     }
 
-    fn lines(self) -> impl Iterator<Item = String> {
-        self.0.into_iter().map(|(name, n)| if n > 1 { format!("{name} ×{n}") } else { name })
+    fn once(self) -> impl Iterator<Item = String> {
+        self.all.into_iter().map(|(name, _)| name)
+    }
+
+    /// "Serum ×3".
+    fn counted(self) -> impl Iterator<Item = String> {
+        self.all.into_iter().map(|(name, n)| if n > 1 { format!("{name} ×{n}") } else { name })
     }
 }
 
@@ -259,7 +275,7 @@ fn fl_studio(b: &[u8], s: &mut Summary) -> Result<()> {
         let units: Vec<u16> = v.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&u| u != 0).collect();
         String::from_utf16_lossy(&units)
     };
-    let (mut plugins, mut channels, mut patterns, mut samples) = (Counted::default(), Vec::new(), Vec::new(), Vec::new());
+    let (mut plugins, mut channels, mut patterns, mut samples) = (Names::default(), Names::default(), Names::default(), Names::default());
     let (mut beats, mut beat, mut in_channels, mut wrapper) = (None, None, false, false);
     for (id, v) in fl_events(b, data + 8) {
         match id {
@@ -269,13 +285,13 @@ fn fl_studio(b: &[u8], s: &mut Summary) -> Result<()> {
             // the arrangement comes after the channels: from here a name is the name of an effect in the mixer
             99 => in_channels = false,
             156 => s.fact("Tempo", bpm(f64::from(u32le(v, 0).unwrap_or(0)) / 1000.0)),
-            193 => patterns.push(words(v, wide)),
+            193 => patterns.add(words(v, wide)),
             194 => s.fact("Başlık", words(v, wide)),
             195 => {
                 let comment = words(v, wide);
                 s.fact("Yorum", if comment.starts_with("{\\rtf") { super::rtf(comment.as_bytes()) } else { comment });
             }
-            196 => samples.push(file_name(&words(v, wide))),
+            196 => samples.add(file_name(&words(v, wide))),
             199 => {
                 let version = text(v);
                 let mut parts = version.split('.').map(|p| p.parse::<u32>().unwrap_or(0));
@@ -289,7 +305,7 @@ fn fl_studio(b: &[u8], s: &mut Summary) -> Result<()> {
                     plugins.add(name);
                 }
             }
-            203 if in_channels => channels.push(words(v, wide)),
+            203 if in_channels => channels.add(words(v, wide)),
             206 => s.fact("Müzik türü", words(v, wide)),
             207 => s.fact("Sanatçı", words(v, wide)),
             213 if wrapper => {
@@ -314,10 +330,10 @@ fn fl_studio(b: &[u8], s: &mut Summary) -> Result<()> {
     if let (Some(n), Some(d)) = (beats, beat) {
         s.fact("Ölçü birimi", format!("{n}/{d}"));
     }
-    s.list("Müzik eklentileri", plugins.lines());
-    s.list("Kanallar", channels);
-    s.list("Desenler", patterns);
-    s.list("Ses örnekleri", samples);
+    s.list("Müzik eklentileri", plugins.counted());
+    s.list("Kanallar", channels.once());
+    s.list("Desenler", patterns.once());
+    s.list("Ses örnekleri", samples.once());
     Ok(())
 }
 
@@ -373,7 +389,7 @@ fn attribute(tag: &str, name: &str) -> Option<String> {
 
 /// Reads the set tag by tag: a tree of 18 MB of XML takes ten times that in memory, for the dozen tags looked at here.
 fn ableton(xml: &str, s: &mut Summary) {
-    let (mut tracks, mut plugins, mut samples) = (Vec::new(), Counted::default(), Vec::new());
+    let (mut tracks, mut plugins, mut samples) = (Vec::new(), Names::default(), Names::default());
     let (mut tempo, mut signature) = (None, None);
     // the tag whose first `Manual` or name is waited for
     let (mut in_tempo, mut in_signature, mut in_sample, mut in_track) = (false, false, false, false);
@@ -397,7 +413,9 @@ fn ableton(xml: &str, s: &mut Summary) {
             "Ableton" => s.fact("Yapıldığı program", attribute(tag, "Creator").unwrap_or_default()),
             "AudioTrack" | "MidiTrack" | "GroupTrack" | "ReturnTrack" if tag.contains(" Id=\"") => in_track = true,
             "EffectiveName" if in_track => {
-                tracks.push(value());
+                if tracks.len() < NAMES_MAX {
+                    tracks.push(value());
+                }
                 in_track = false;
             }
             // (a scene can have one too, as an empty tag)
@@ -420,7 +438,7 @@ fn ableton(xml: &str, s: &mut Summary) {
             "Name" if plugin_at == Some(depth) => plugins.add(value()),
             "SampleRef" => in_sample = true,
             "Path" | "Name" if in_sample && !value().is_empty() => {
-                samples.push(file_name(&value()));
+                samples.add(file_name(&value()));
                 in_sample = false;
             }
             _ => {}
@@ -431,12 +449,12 @@ fn ableton(xml: &str, s: &mut Summary) {
     }
     s.fact("Tempo", tempo.map(bpm).unwrap_or_default());
     s.fact("Ölçü birimi", signature.unwrap_or_default());
-    s.list("Müzik eklentileri", plugins.lines());
+    s.list("Müzik eklentileri", plugins.counted());
     // (two tracks can have one name)
     let mut rows = vec![vec![String::from("#"), (s.tr)("Ad")]];
     rows.extend(tracks.into_iter().enumerate().map(|(i, t)| vec![(i + 1).to_string(), t]));
     s.rows("İzler", rows);
-    s.list("Ses örnekleri", samples);
+    s.list("Ses örnekleri", samples.once());
 }
 
 // ---------------------------------------------------------------- MIDI
@@ -538,7 +556,9 @@ fn midi(b: &[u8], s: &mut Summary) -> Result<()> {
         if &b[at..at + 4] == b"MTrk" {
             let mut t = Track::default();
             let _ = midi_track(&b[at + 8..end], &mut t, &mut song);
-            tracks.push(t);
+            if tracks.len() < NAMES_MAX {
+                tracks.push(t);
+            }
         }
         at = end;
     }
@@ -583,11 +603,18 @@ fn midi_seconds(division: u16, song: &Song) -> f64 {
 fn sound_font(mut f: impl Read + Seek, s: &mut Summary) -> Result<()> {
     // The samples are nearly all of the file (hundreds of MB) and are stepped over; the names around them are small.
     const PART_MAX: u32 = 16 << 20;
-    fn header(f: &mut impl Read) -> Option<([u8; 4], u32)> {
+    // (a whole one has 3 parts, and about 20 in them)
+    const PARTS_MAX: usize = 1000;
+    let mut parts = 0;
+    // Nothing but zeros is no part. A download that is not finished can have a gigabyte of them, which would be stepped through 8 bytes
+    // at a time.
+    let mut header = |f: &mut dyn Read| -> Option<([u8; 4], u32)> {
         let mut h = [0u8; 8];
         f.read_exact(&mut h).ok()?;
-        Some(([h[0], h[1], h[2], h[3]], u32le(&h, 4)?))
-    }
+        parts += 1;
+        let id = [h[0], h[1], h[2], h[3]];
+        (id != [0; 4] && parts <= PARTS_MAX).then_some((id, u32le(&h, 4)?))
+    };
     f.seek(SeekFrom::Start(12))?;
     let mut presets = Vec::new();
     while let Some((id, len)) = header(&mut f) {
@@ -698,15 +725,21 @@ fn nks(b: &[u8], s: &mut Summary) -> Result<()> {
         if id == b"NISI" {
             // a version, then what the browser shows
             let mut from = b.get(at + 12..end).context("NISI")?;
-            json(&msgpack(&mut from, 0).context("NISI")?, s);
+            json(&msgpack(&mut from, 0, &mut { VALUES_MAX }).context("NISI")?, s);
         }
         at = end + (len as usize & 1);
     }
     Ok(())
 }
 
-/// MessagePack, the part of it these files use, as JSON; `None` for damaged data and what is nested past any use.
-fn msgpack(b: &mut &[u8], depth: usize) -> Option<Value> {
+/// JSON as a tree, but not one that would take a hundred times the memory the file has bytes.
+fn tree(b: &[u8]) -> Result<Value> {
+    ensure!(b.iter().filter(|c| matches!(c, b'[' | b'{' | b',' | b':')).count() <= VALUES_MAX, "too many values");
+    Ok(serde_json::from_slice(b)?)
+}
+
+/// MessagePack, the part of it these files use, as JSON; `None` for damaged data, what is nested past any use and more than `left` values.
+fn msgpack(b: &mut &[u8], depth: usize, left: &mut usize) -> Option<Value> {
     fn take<'a>(b: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
         let (v, rest) = b.split_at_checked(n)?;
         *b = rest;
@@ -718,18 +751,24 @@ fn msgpack(b: &mut &[u8], depth: usize) -> Option<Value> {
     if depth > 16 {
         return None;
     }
+    *left = left.checked_sub(1)?;
     let first = number(b, 1)? as u8;
     let string = |b: &mut &[u8], n: u64| take(b, usize::try_from(n).ok()?).map(|v| Value::from(String::from_utf8_lossy(v)));
     // (nothing is set aside for the length: it comes from the file)
-    let array = |b: &mut &[u8], n: u64| (0..n).map(|_| msgpack(b, depth + 1)).collect::<Option<Vec<_>>>().map(Value::Array);
-    let map = |b: &mut &[u8], n: u64| {
-        let pairs = (0..n).map(|_| Some((msgpack(b, depth + 1)?.as_str().unwrap_or_default().to_string(), msgpack(b, depth + 1)?)));
+    let mut array = |b: &mut &[u8], n: u64| (0..n).map(|_| msgpack(b, depth + 1, left)).collect::<Option<Vec<_>>>().map(Value::Array);
+    if matches!(first, 0x90..=0x9f) {
+        return array(b, u64::from(first & 0x0f));
+    }
+    if matches!(first, 0xdc | 0xdd) {
+        return number(b, 2 << (first - 0xdc)).and_then(|n| array(b, n));
+    }
+    let mut map = |b: &mut &[u8], n: u64| {
+        let pairs = (0..n).map(|_| Some((msgpack(b, depth + 1, left)?.as_str().unwrap_or_default().to_string(), msgpack(b, depth + 1, left)?)));
         pairs.collect::<Option<serde_json::Map<_, _>>>().map(Value::Object)
     };
     match first {
         0x00..=0x7f => Some(first.into()),
         0x80..=0x8f => map(b, u64::from(first & 0x0f)),
-        0x90..=0x9f => array(b, u64::from(first & 0x0f)),
         0xa0..=0xbf => string(b, u64::from(first & 0x1f)),
         0xc0 => Some(Value::Null),
         0xc2 | 0xc3 => Some((first == 0xc3).into()),
@@ -741,7 +780,6 @@ fn msgpack(b: &mut &[u8], depth: usize) -> Option<Value> {
         0xd2 => number(b, 4).map(|v| (v as i32).into()),
         0xd3 => number(b, 8).map(|v| (v as i64).into()),
         0xd9..=0xdb => number(b, 1 << (first - 0xd9)).and_then(|n| string(b, n)),
-        0xdc | 0xdd => number(b, 2 << (first - 0xdc)).and_then(|n| array(b, n)),
         0xde | 0xdf => number(b, 2 << (first - 0xde)).and_then(|n| map(b, n)),
         0xe0..=0xff => Some((first as i8).into()),
         _ => None,
@@ -761,9 +799,10 @@ fn json(v: &Value, s: &mut Summary) {
         ("Açıklama", &["presetDescription", "description", "comments", "comment", "notes"]),
         ("Sürüm", &["productVersion", "synth_version"]),
     ];
-    /// Words, and lists of them however they are nested; nothing for the rest.
+    /// Words, and lists of them however they are nested; nothing for the rest. (The line they go into has room for fewer.)
     fn words(v: &Value, out: &mut Vec<String>) {
         match v {
+            _ if out.len() >= 200 => {}
             Value::String(t) if !t.trim().is_empty() && !out.contains(t) => out.push(t.trim().to_string()),
             Value::Number(n) => out.push(n.to_string()),
             Value::Array(a) => a.iter().for_each(|v| words(v, out)),
@@ -1008,6 +1047,50 @@ mod tests {
         for line in ["| Hazır ses | Choirs |", "| Yayımcı | NI! |", "| Ses bankası | Kontakt |"] {
             assert!(got.contains(line), "{line}: {got}");
         }
+    }
+
+    #[test]
+    fn a_file_made_to_fill_the_memory_is_given_up() {
+        // a list of nothing but empty lists: one byte each in the file, a hundred times that as a tree
+        let lists = VALUES_MAX + 1;
+        assert!(tree(format!("[{}[]]", "[],".repeat(lists)).as_bytes()).is_err());
+        let mut packed = vec![0xdd];
+        packed.extend((lists as u32).to_be_bytes());
+        packed.extend(std::iter::repeat_n(0x90, lists));
+        assert_eq!(msgpack(&mut &packed[..], 0, &mut { VALUES_MAX }), None);
+        assert!(msgpack(&mut &packed[..], 0, &mut { lists + 1 }).is_some());
+        // more plugins than any project has, each with a name of its own
+        let mut names = Names::default();
+        (0..NAMES_MAX * 3).for_each(|n| names.add(n.to_string()));
+        names.add("7".into());
+        assert_eq!(names.all.len(), NAMES_MAX);
+        assert_eq!(names.counted().nth(7).as_deref(), Some("7 ×2"));
+    }
+
+    #[test]
+    fn a_soundfont_that_is_not_all_there_ends_at_its_first_gap() {
+        /// Zeros without an end, and how often they were read.
+        struct Gap(u64, usize);
+        impl Read for Gap {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.1 += 1;
+                assert!(self.1 < 100, "stepped through");
+                buf.fill(0);
+                self.0 += buf.len() as u64;
+                Ok(buf.len())
+            }
+        }
+        impl Seek for Gap {
+            fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+                self.0 = match to {
+                    SeekFrom::Start(n) => n,
+                    SeekFrom::Current(n) => self.0.saturating_add_signed(n),
+                    SeekFrom::End(_) => u64::MAX,
+                };
+                Ok(self.0)
+            }
+        }
+        assert_eq!(told(|s| sound_font(Gap(0, 0), s).unwrap()), "");
     }
 
     #[test]
